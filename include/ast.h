@@ -413,6 +413,16 @@ struct AssignStmt : Statement {
     bool    isClassAssign = false;
     TypePtr assignClassType;
 
+    // ── 不可平凡复制时的赋值运算符符号（[class.copy.assign]）──────────────
+    // 定位：非空 ⇒ 这条赋值要发真实调用（拷贝赋值 / 移动赋值），不做逐字节复制。
+    // 锚点：clang 在 Sema::BuildOverloadedBinOp 里把 `b = a` 建成 CXXOperatorCallExpr，
+    //       目标由 AddImplicitlyDeclaredMembers 生成的 operator= 声明决定。
+    // 动机：operator= 的名字里没有"拷贝还是移动"的信息（同名同参数个数），
+    //       只有 Sema 手上的 specialKind 分得清 —— 符号必须由 Sema 回填。
+    // demo：struct S{S(const S&); }; `b = a;` ⇒ assignSymbol="S_operator__1"
+    //       （平凡类保持空串 ⇒ CodeGen 走逐字节复制，零漂移）
+    std::string assignSymbol;
+
     void accept(AstVisitor& v) override { v.visit(*this); }
 };
 
@@ -573,6 +583,22 @@ struct Parameter {
     TypePtr     type;
 };
 
+// ─── 隐式特殊成员函数的种类（[class.copy.ctor] / [class.copy.assign]）────────
+// 定位：标出"这一个是四大特殊成员里的哪一个"，供 Sema 合成与 CodeGen 发射共用。
+// 锚点：clang 用 CXXSpecialMemberKind（clang/AST/DeclCXX.h）+ `Sema::AddImplicitly
+//       DeclaredMembers`（clang/lib/Sema/SemaDeclCXX.cpp）；本实现只保留拷贝/移动两轴。
+// 动机：调用点必须能分清"左值 ⇒ 拷贝、右值 ⇒ 移动"，而这条判据不能由函数名
+//       （拷贝构造与移动构造都叫类名）或参数个数（都是 1）区分 —— 只能由声明标记。
+// demo：struct S{} 合成出四个：CopyCtor(S(const S&)) / MoveCtor(S(S&&)) /
+//       CopyAssign(S& operator=(const S&)) / MoveAssign(S& operator=(S&&))。
+enum class SpecialMemberKind : uint8_t {
+    None,
+    CopyCtor,     // T(const T&)         [class.copy.ctor]
+    MoveCtor,     // T(T&&)              [class.copy.ctor]
+    CopyAssign,   // T& operator=(const T&)  [class.copy.assign]
+    MoveAssign,   // T& operator=(T&&)       [class.copy.assign]
+};
+
 // ─── 函数声明 ─────────────────────────────────────────────────────────────────
 // 对应 [dcl.fct]/[dcl.fct.def]；clang: FunctionDecl（成员函数为 CXXMethodDecl）。
 // demo: int f(int a) { return a; } ⇒ FunctionDecl{ name=f, returnType=int,
@@ -597,6 +623,16 @@ struct FunctionDecl : Declaration {
     bool                 isStatic = false;
     std::string          mangledName;     // 符号修饰后的名字（阶段4填充）
     std::string          ownerClassName;  // 所属类名（如果是成员函数）
+
+    // ── 隐式特殊成员（[class.copy]/[class.dtor]）───────────────────────────
+    // 定位：specialKind 非 None ⇒ 这是"拷贝/移动"轴上的四个特殊成员之一。
+    // 锚点：clang 同信息落在 CXXMethodDecl 的 getCopyConstructorType 一类查询上，
+    //       判定源头是 Sema::AddImplicitlyDeclaredMembers（SemaDeclCXX.cpp:14300+）。
+    // 动机：声明【体】是空的 —— 逐成员复制由 CodeGen 按对象布局发射（形参是引用、
+    //       返回是引用，都需要隐式 this 与成员布局，用 AST 语句写反而绕远）；
+    //       标记留在声明上，CodeGen 才能分清"空体"与"逐成员复制"。
+    SpecialMemberKind    specialKind = SpecialMemberKind::None;
+    bool                 isDefaulted = false;  // 编译器合成的（用户没写）
 
     FunctionDecl() : Declaration(NodeKind::Function) {}
 

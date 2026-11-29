@@ -103,6 +103,7 @@ add_executable(unit_tests
     tests/unit/test_ref_alias.cpp
     tests/unit/test_template_qualified_expr.cpp
     tests/unit/test_nested_class_ctor_identity.cpp
+    tests/unit/test_special_members.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp

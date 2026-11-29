@@ -183,6 +183,23 @@ private:
     // ── 顶层生成 ──
     // 发射一个完整函数：序言 → 形参 spill → 函数体 → 尾声
     void emitFunction(FuncDeclPtr func);
+
+    // ── 隐式特殊成员（[class.copy.ctor]/[class.copy.assign]）──
+    // 类名 → 合成的拷贝构造 / 移动构造符号（generate 从函数列表里收）。
+    // 逐成员复制时要调【类成员】的拷贝构造，而成员符号由 Sema 的 mangling 定，
+    // CodeGen 不许自己拼（同名同参数个数的构造函数靠类型链区分，规则有状态）。
+    std::unordered_map<std::string, std::string> m_copyCtorSymbol;
+    std::unordered_map<std::string, std::string> m_moveCtorSymbol;
+    // 发射"默认化的拷贝/移动构造与赋值"的函数体：逐成员 ——
+    //   标量成员 ⇒ 按字段宽度逐字节复制；类成员 ⇒ 调它的拷贝构造（[class.copy.ctor]/9）。
+    // dstBase/srcBase 是 %rbp 相对偏移（dst = this 槽，src = 形参槽，槽里放的是地址）。
+    void emitDefaultedSpecialMember(const FuncDeclPtr& func);
+    // 递归本体：把 clsType 的成员从 src 复制到 dst（按字段偏移，不碰 _vptr）。
+    void emitMemberwiseCopyBody(TypePtr clsType, int dstBase, int srcBase, int depth);
+    // 复制一段连续字节：dst/src 是 %rbp 相对基址。等价 memcpy（自研链接器无 memcpy
+    // 可绑 ⇒ rep movsb 展开，与 visit(VarDeclStmt) 的平凡拷贝同款）。
+    void emitByteCopy(int dstBase, int srcBase, uint32_t fieldOffset, uint32_t size,
+                      const std::string& what);
     // 为含虚函数的类发射 vtable（.data 段，符号名 _ZTV 前缀）
     void emitVTable(const std::string& className, TypePtr classType);
     // 为含虚函数的类发射 RTTI type_info（.data 段，符号名 _ZTI 前缀）

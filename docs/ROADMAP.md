@@ -82,6 +82,7 @@
 | 0-9 | **Sema 的 `stack@` 与 CodeGen 实际槽位不一致**（BUGS.md B63） | 观测层（日志/文档与实现不同源） | `struct S{int f(int a){int x=a;return x;}}` ⇒ Sema 日志 `a@-8, this@-16, x@-24` / 汇编 `this→-8, a→-16, x→-32`（成员函数顺序相反；形参后第一个局部差一格）。自由函数：`s@-24` vs `s→-32` | 二选一：① Sema 按 ABI 顺序（sret → this → 形参 → 局部，含 CodeGen 的保留槽）分配；② 明确声明 `stackOffset` 是 Sema 模型、并把 `docs/lines/03` 的对照表改掉 | 日志 `stack@` 与 `-N(%rbp)` 逐名字相等；或文档明确二者不同源 |
 | 0-10 | **`const T&` 的两种表示：`makeConst` 不归一**（BUGS.md B64） | 合法程序被拒 + 类型表示不唯一（潜在静默算错） | `typedef int& R; const R r = a;` ⇒ clang rc=0（仅警告 cv 无效）/ minicc rc=1 `Type mismatch … declared 'int& const'`；`int& const` 直接写 clang 报 ill-formed / minicc 建成 `int& const`。★ `isWritableLValueRefType` 第 34 行是**恒假死代码**（同一节点不可能既是引用又是 const） | ① `Type::makeConst`：内层是引用 ⇒ 原样返回（忽略 cv）；② Parser 后缀 const 遇引用 ⇒ 报 `'const' qualifier may not be applied to a reference`；③ 删 `codegen.cpp:34` | `typedef` / `using` / 别名模板三形态 rc=0 且写回生效；`int& const` 与 clang 同文案；`const int&` 零漂移 |
 | 0-11 ✅ | **嵌套类的构造/析构身份 + 初始化列表构造目标**（BUGS.md B60） | ★ **合法程序汇编期炸 + 静默泄漏** | `struct Outer{struct Inner{int v; Inner(int x){v=x;}}; Inner m; Outer():m(9){}};` ⇒ clang rc=**9** / 修前 minicc **汇编失败** （`as` 报 `junk '::Inner_Outer::Inner_1'`）；合成 ctor 名字拿登记名 ⇒ `Outer::Mem_int_Outer::Mem_int` 与用户写的口径不一致；成员名泄漏成全局可见（`namespace N{struct S{}; } int main(){ S; }` 静默通过） | 判据单点 `unqualifiedName`（构造函数的名字 = 本类**裸名**）+ `CtorInitializer::{isBaseInit,ctorSymbol}` 由 Sema 回填（`resolveCtorInitTarget` 校验与回填共用 + `pickBestByArgs` 选定）；符号表**只登记自由函数** | ✅ **已完成 2026-11-20**：与 clang 对拍全绿（嵌套/命名空间/成员类模板/类模板内嵌套/new 七类形态）；单测 `NestedCtorIdentity.*` 8 例 + 集成 tests/lang/test_basics_39；突变验证 **10/10**；ctest 436 → **444**；集成 **106 份有意漂移**（合成 ctor/dtor 名字 + 成员函数退出全局符号表，rc 与运行输出逐字节不变，已重刷基线）；docs/learn/62 + BUGS.md B60（连带登记 **B61**：`m_classLocals` 平表） |
+| 0-12 | **覆写判定缺"返回类型相同或协变"这道判据**（BUGS.md B65） | ★ **静默接受非法程序** (+ 潜在静默算错) | `struct B{virtual int f(){return 1;}}; struct D:B{double f(){return 2;}};` ⇒ clang rc=1 `virtual function 'f' has a different return type ('double') ... (which has return type 'int')` / minicc rc=0 且 `vtable[0]=D_f`（当覆写、复用基类槽）。协变返回（`B*` → `D*`）同款：能过不是判对，是**根本没判** | 槽位命中的两处（主表 `semantic_analyzer.cpp:2163` / 次表 `:2182`）之后加一次 `Type::equals` 返回类型比对（**不能比 toString 文本** —— 此处形参/返回类型尚未 resolveType）；不等 ⇒ 报 clang 同文案；协变放宽可选。★ 符号 mangling **不动**（Itanium ABI 非模板函数不含返回类型，形参链是对的） | 非法形态 rc=1 且与 clang 同文案；协变返回 rc=0 并与 clang 对拍；既有 444 用例零回归 |
 
 ### 0.2 主线 L：对象模型与布局原理（★ 2026-11-20 用户定向）
 
@@ -92,7 +93,7 @@
 
 | 探针（2026-11-20 实跑） | clang | minicc |
 |---|---|---|
-| `struct S{int v; S(){v=1;} S(const S& o){v=o.v+10;}}; S a; S b=a;` | rc=**11** | rc=**1**（用户写的拷贝构造**从未被调用**，走的仍是逐字节拷贝） |
+| `struct S{int v; S(){v=1;} S(const S& o){v=o.v+10;}}; S a; S b=a;` | rc=**11** | ~~rc=**1**（用户写的拷贝构造**从未被调用**，走的仍是逐字节拷贝）~~ ⇒ ✅ **已修**（B66 / learn/63，现 rc=11） |
 | `struct D : virtual B { int y; };` | rc=3 | **解析期拒收**（`Expected base class name: got 'virtual'`） |
 | `struct E{}; struct D{E e; int v;}; sizeof(D)` | 8 | **没有 `sizeof`**（`use of undeclared identifier 'sizeof'`）⇒ 布局无法与 clang 对拍 |
 
@@ -101,7 +102,7 @@
 | 批 | 要回答的原理问题 | 现状 | 落点 | 验收 |
 |---|---|---|---|---|
 | L1 | 为什么 `struct {char c; int i;}` 是 8 不是 5？数组步长为什么必须等于 sizeof？ | 布局只有顺序累加 + 4/8 字节宽；无 `sizeof`/`alignof` | `Type` 引入 `alignment`；`computeClassLayout` 按 [basic.align] 算对齐与尾部补齐；Sema 把 `sizeof`/`alignof` 折叠成常量（CodeGen 空操作） | 与 clang 对拍 20 个结构的 `sizeof`/`alignof`；既有集成用例零回归（或有申报的漂移） |
-| L2 | 为什么 `sizeof(D)` 可能比成员之和更小（EBO）？哪些类能 `memcpy`？`S b = a;` 为什么必须调拷贝构造？ | 无 EBO、无平凡性判据、用户拷贝构造被忽略（实测 rc=1 vs clang 11） | `[class.prop]` 三条判据（trivial / standard-layout / trivially_copyable）+ EBO 摆放 + 用户定义的拷贝/移动构造与赋值（rule of five） | 对拍 sizeof；`S b = a` 走用户拷贝构造（rc=11）；平凡性判定表 + `memcpy` 边界用例 |
+| L2 | 为什么 `sizeof(D)` 可能比成员之和更小（EBO）？哪些类能 `memcpy`？`S b = a;` 为什么必须调拷贝构造？ | ✅ **第一步已完成**（B66 / learn/63）：六个特殊成员全部生成、`isTriviallyCopyable` 判据落地、`S b = a` 走真实拷贝构造（rc=11）。⬜ 仍缺：EBO 摆放、`trivial` / `standard-layout` 两档细分、用户可写 `operator=`（要 M0 运算符重载） | `[class.prop]` 三条判据（trivial / standard-layout / trivially_copyable）+ EBO 摆放 + 用户定义的拷贝/移动构造与赋值（rule of five） | 对拍 sizeof；`S b = a` 走用户拷贝构造（rc=11）✅；平凡性判定表 + `memcpy` 边界用例 |
 | L3 | 虚继承：为什么 `&d.Base` ≠ `&d`？为什么虚基类只由**最派生类**构造？ | 解析期直接拒收 | 虚基类偏移表（Itanium §2.6）+ 共享子对象 + 构造顺序（最派生类负责虚基类） | 菱形虚继承的 sizeof / 逐字段偏移与 clang 对拍 |
 | L4 | placement new 之后为什么需要 `launder`？类型双关为什么必须 `memcpy`？ | 无显式析构调用、无存储期模型 | 显式析构语法 + placement new + [basic.life] 语义演示（复用现有 RAII 析构机制） | 与 clang 对拍 placement new / 显式析构场景 |
 | L5（可选） | 位域怎么装进 4 字节？union 的活跃成员是谁？ | 解析期都没有 | 位域打包规则 + union 布局与活跃成员 | 与 clang 对拍 sizeof / 位域读写 |

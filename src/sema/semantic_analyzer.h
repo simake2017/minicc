@@ -369,6 +369,20 @@ private:
     // 类注册：合并继承字段/vtable → 收集成员 → 布局 → 入符号表
     void processClassDecl(ClassDeclPtr decl);
 
+    // ── 隐式特殊成员（[class.copy] / [class.copy.assign] / [class.dtor]）──
+    // 判据「这个类的拷贝是不是可以按位复制」—— 调用点（拷贝初始化、同类赋值）
+    // 靠它二选一：平凡 ⇒ 就地逐字节复制（等价于平凡拷贝构造，且 clang 也不发射），
+    // 不平凡 ⇒ 必须发真实调用（用户写的拷贝构造/赋值可能带逻辑）。
+    // 锚点：clang/AST/Type.h 的 Type::isTriviallyCopyableType +
+    //       clang/lib/Sema/SemaDeclCXX.cpp:14027 Sema::AddImplicitlyDeclaredMembers。
+    bool isTriviallyCopyable(const TypePtr& classType, int depth = 0);
+    // 合成缺失的四个特殊成员（已有用户版本则跳过），声明体留给 CodeGen 逐成员发射。
+    void synthesizeSpecialMembers(ClassDeclPtr decl);
+    // 在类的方法表里找某个特殊成员（用户写的与合成的同等看待，判据单点）。
+    static FuncDeclPtr findSpecialMember(const ClassDeclPtr& decl, SpecialMemberKind kind);
+    // 用户是否【自己写了】某个特殊成员（决定合成与否；合成的另算）。
+    static bool hasUserDeclaredSpecial(const ClassDeclPtr& decl, SpecialMemberKind kind);
+
     // ── 继承图打印（可观测性：编译期输出整棵类型继承树）──
     // Pass 1 注册完成后调用：以无基类的类为根，按 baseClassName 建树，
     // ASCII 树形打印；标注 [polymorphic] 表示该类带虚函数表（可参与

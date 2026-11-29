@@ -41,6 +41,39 @@
 
 ### 最近批次（完整记录）
 
+✅ **六个特殊成员补齐：默认生成拷贝/移动构造与拷贝/移动赋值（BUGS.md B66，docs/learn/63）** ——
+★ 起点是用户问的那句「**是不是没有默认构造/拷贝构造/拷贝赋值/移动构造/移动赋值/析构这个规则**」
+—— 实测确认：**六个里只做了两个**（默认构造 + 析构），中间四个既没有声明也没有调用点。
+① **病灶**：`isTrivialCopy` / `isClassAssign` 两个标志位**无条件**置位 ⇒
+`struct S{int v; S(){v=1;} S(const S& o){v=o.v+100;}}; S a; S b = a;` ⇒
+clang rc=**101** / 修前 minicc rc=**1**（用户拷贝构造**从未被调用**，静默算错）。
+★ 日志还写着"平凡拷贝（**无用户拷贝构造**）"—— 判据根本没看。
+② **判据单点**：`isTriviallyCopyable`（[class.prop]/1 简化版）：用户声明了析构或任一特殊成员、
+或任一成员/基类不可平凡复制 ⇒ 不可平凡复制。**平凡 ⇒ 就地逐字节（零漂移）；
+不平凡 ⇒ 回填符号 + 发真实调用**。
+③ **身份落在声明上**：`FunctionDecl::specialKind`（拷贝/移动构造名字相同、参数个数相同；
+拷贝/移动赋值连名字都同为 `operator=`）⇒ 用户手写的也**按首形参形态打同一个标**
+（[class.copy.ctor]/1,5），`findSpecialMember` 只认标记（突变 m6：去掉打标 ⇒ 三例同时红）。
+④ **CodeGen 逐成员展开**：合成函数 body 是空块，`emitDefaultedSpecialMember` 按对象布局
+遍历 —— 类成员 `callq` 它的拷贝构造、标量 `rep movsb`（[class.copy.ctor]/9）；
+`_vptr` 不参与（字段从偏移 8 起，构造分支负责装）。
+⑤ **clang 对照**：`Sema::AddImplicitlyDeclaredMembers`（SemaDeclCXX.cpp:14027）逐个
+Declare；平凡性 `Type::isTriviallyCopyableType`；发射 `CGClass.cpp:EmitCopyOrMoveConstructor`。
+测试 tests/unit/test_special_members.cpp（`SpecialMembers.*` 9 例，断言性质：合成齐四个 /
+用户版本不重复合成 / 拷贝与移动符号不同 / 不平凡 ⇒ callq / 平凡 ⇒ 就地 movsb / 类成员递归 /
+赋值走 operator= / vptr 不参与）+ 集成 tests/lang/test_basics_40_special_members.cpp
+（12 检查点，与 clang 对拍 rc=0）；突变验证 **6/6** 单测实跑变红、5/6 集成侧同样红
+（m5 集成侧不可观测：合成的拷贝赋值本身逐字节，只能由汇编断言钉住）。
+全量 ctest 444 → **453**；集成 **174** 份（新增 1 份、**112 份有意漂移** —— 每类多 4 个
+合成函数体 + 若干 `[special]` / `[sema:self]` 日志行；★ **rc 与运行输出逐字节不变**，
+已重刷基线）；build 0 警告。
+文档 docs/learn/63 + BUGS.md B66 + ROADMAP §0.2 L2（标"第一步完成"）+ README 计数器。
+★ **边界**：移动构造/移动赋值的**调用点不可达**（`T b = T(x);` 与 `T b = f();` 都走
+拷贝省略，`b = T();` 的空实参构造表达式尚未识别）／用户手写 `operator=` 要 M0 运算符重载／
+模板实例类不合成（实例化不经 `processClassDecl`）／**合成的默认构造与析构仍不递归成员**
+（那是六大里第 1、6 项自己的缺口，`struct Inner{Inner(){v=5;}}; struct Outer{Inner m;};`
+⇒ 0 vs clang 5）。
+
 ✅ **嵌套类的构造/析构身份 + 初始化列表构造目标已完成（BUGS.md B60，docs/learn/62）** ——
 ★ 起点是用户点单的一句观察：「`semantic_analyzer.cpp:2060` 这里的 `decl->name`
 **有可能是 `A::B::className` 了**」—— 核实后确认：**那两行名字比较是死分支**
@@ -319,6 +352,7 @@ S f(){S s; s.v=7; return s;} int main(){S x=f(); return x.v;}`
 | 52 | 成员模板的形参表收口到自由模板那一份（BUGS.md B56，docs/learn/58） | learn/58 ｜ B56 ｜ tests×2 |
 | 53 | 引用的别名语义（BUGS.md B6，docs/learn/59） | learn/59 ｜ B6/B58 ｜ tests×2 |
 | 54 | 嵌套类的构造/析构身份 + 初始化列表构造目标（BUGS.md B60，docs/learn/62） | learn/62 ｜ B60/B61 ｜ tests×2 |
+| 55 | 六个特殊成员补齐（拷贝/移动构造 + 拷贝/移动赋值，BUGS.md B66，docs/learn/63） | learn/63 ｜ B66 ｜ tests×2 |
 
 ### 交接状态
 

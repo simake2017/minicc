@@ -85,6 +85,8 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B59](#b59-模板限定表达式丢失多级链静态调用误走对象通道) | 多级 template-id 限定链与静态调用通道 | Parser / Sema / CodeGen | 中 | ✅ 已修 |
 | [B60](#b60-构造函数的名字被登记名占位合成-ctor-与初始化列表构造符号三处各算一遍) | 合成 ctor/dtor 拿**登记名**当函数名 + 初始化列表的嵌套字段/基类构造符号由 CodeGen **硬拼** ⇒ 限定名类拼出的符号没人定义（`as` 报 junk） | `src/sema/semantic_analyzer.cpp` 合成处 + `src/codegen/codegen.cpp` init-list 两分支 | 高（嵌套/命名空间/成员类模板的构造全线；合法程序汇编期炸） | ✅ 已修 |
 | [B61](#b61-m_classlocals-是平表同一函数里不同块的同名类对象互相串栈偏移) | `m_classLocals` 不随块退出清理 ⇒ 后一个块的同名类对象拿到前一个块的栈偏移（**静默算错**） | `src/codegen/codegen.cpp` `m_classLocals` 登记/清理 | 中（合法程序静默取错地址） | ⬜ 未修 |
+| [B65](#b65-覆写判定只用形参链返回类型不一致的覆写被静默接受) | 覆写检测只比「槽位名 + 形参类型链」，**不看返回类型** ⇒ clang 拒收的 `virtual int f()` / `double f()` 被当覆写接受（协变返回也从未校验） | `src/sema/semantic_analyzer.cpp:2151`（`paramTypeChain` 调用点） | 中（非法程序静默通过 + 槽位按错 ABI 解释） | ⬜ 未修 |
+| [B66](#b66-六个特殊成员只做了两个拷贝移动构造与拷贝移动赋值从不生成) | 六大特殊成员只做了默认构造与析构；`isTrivialCopy` / `isClassAssign` **无条件**逐字节复制 ⇒ 用户写的拷贝构造**从未被调用**（clang 101 / 修前 minicc 1，静默算错） | `src/sema/semantic_analyzer.cpp` 合成处 + 两个调用点分流；`src/codegen/codegen.cpp` 逐成员展开 | 高（静默算错） | ✅ 已修 |
 
 > ★ **索引欠账（历史遗留，已补）**：B33、B37~B46 一度**未补进上表**（条目正文都在，
 > 只是索引没跟上）—— 本表自 B36 之后断档；2026-11-11 已把缺失行补齐。
@@ -4096,3 +4098,128 @@ int main() {
 
 **回归（修后要补）**：单测一例钉住"不同块同名类对象各拿各的偏移"
 （本批的 `tests/lang/test_basics_39` 里检查点②已用改名规避，修好后可改回同名）。
+
+## B65. 覆写判定只用形参链：返回类型不一致的覆写被静默接受
+
+- severity: medium ｜ status: open ｜ related: src/sema/semantic_analyzer.cpp:2151, docs/ROADMAP.md §0.1 批 0-12
+
+**现象**（实测，2026-11-20）：
+
+```cpp
+struct B { virtual int f() { return 1; } };
+struct D : B { double f() { return 2; } };   // 同名同参、不同返回类型 ⇒ 标准下非法
+int main() { D d; B* p = &d; return p->f(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | `error: virtual function 'f' has a different return type ('double') than the function it overrides (which has return type 'int')` |
+| minicc | **rc=0 通过**；日志 `method: f() → double [virtual]`、`vtable[0] = D_f`（当覆写，复用基类槽） |
+
+跑起来 rc=2 —— 这次碰巧对（两边都只看 `%rax`）。但槽位的 ABI 解释已经错了：
+若基类写 `virtual double f()`、派生写 `int f()`，调用方按 `%xmm0` 读，
+拿到的就是垃圾值 ⇒ **非法程序静默通过 + 潜在静默算错**。
+
+**根因**：`processClassDecl` 的覆写检测只用「槽位名 + 形参类型链」：
+
+```cpp
+std::string selfSignature = paramTypeChain(method->parameters);  // semantic_analyzer.cpp:2151
+```
+
+`paramTypeChain`（`semantic_analyzer.cpp:1664`）只遍历 `parameters`，返回类型完全不参与。
+clang 把这件事拆成**两道判据**：
+
+- 第一道 `Sema::IsOverride`（`clang/lib/Sema/SemaOverload.cpp:1672` → `IsOverloadOrOverrideImpl:1348`）：
+  名字 + 形参 + cv/ref 限定 —— 与 minicc 这一行**口径一致**；
+- 第二道 `CheckOverridingFunctionReturnType`（声明 `clang/include/clang/Sema/Sema.h:6299`，
+  调用点 `clang/lib/Sema/SemaDeclCXX.cpp:9297`，与 `addOverriddenMethod` 同一处）：
+  返回类型必须**相同或协变**，否则报 conflicting return type。
+
+minicc 只做了第一道。★ 连带的观察：**协变返回**（基类返回 `B*`、派生返回 `D*`，
+clang 允许）在 minicc 也能过，但**不是判对了，是根本没判** —— 哪天 ABI 需要返回指针调整
+（多继承的协变 thunk）就会暴雷。
+
+**修法**（未做）：
+
+1. 两个命中槽位的分支（主表 `semantic_analyzer.cpp:2163`、次表 `:2182`）之后各加一次
+   返回类型比对，走 `Type::equals`（**不能比字符串**，见下条）；
+2. 不等 ⇒ `error()`，文案对齐 clang 的
+   `virtual function 'f' has a different return type ('X') than the function it overrides (which has return type 'Y')`；
+3. 协变放宽可选（[class.virtual]/8：派生返回指向派生类的指针/引用），对应 clang 的
+   `CheckOverridingFunctionReturnType` 内部协变分支。
+
+**影响面**：只影响虚函数覆写判定。**不影响符号名** —— Itanium ABI 里非模板函数的
+mangling 本就不含返回类型，`memberMethodSymbolName`（`semantic_analyzer.cpp:1691`）
+只用形参链是**对的**，不要跟着一起改。
+
+**附带观察（同一条链，未实测，另立条目时再展开）**：
+`:2151` 拿到的形参类型**还没 resolveType**（那是 `registerFunction` `:2447` 才做的），
+所以签名比的是**解析器原始类型的 toString 文本**。若基类来自模板实例（形参已被替换成
+`Box_int`）、派生类里写 `Box<int>` ⇒ 文本不等 ⇒ 覆写漏判 ⇒ 派生类多占一个槽
+（调用走基类版本 = 静默调错函数）。★ 本条**没能实测**：`struct D : B<int>` 这种
+"模板 id 作基类"的写法 parser 目前拒收（rc=1 `Expected '{' after class name`），
+那本身是另一个缺口。
+
+---
+
+## B66. 六个特殊成员只做了两个：拷贝/移动构造与拷贝/移动赋值从不生成
+
+- severity: high ｜ status: fixed ｜ related: src/sema/semantic_analyzer.cpp（合成处）,
+  src/codegen/codegen.cpp（逐成员展开）, docs/learn/63-special-members.md, ROADMAP §0.2 L2
+
+**现象**（实测，clang++-18 对拍）：
+
+```cpp
+struct S { int v; S() { v = 1; } S(const S& o) { v = o.v + 100; } };
+int main() { S a; S b = a; return b.v; }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=**101**（调了用户的拷贝构造） |
+| minicc（修前） | rc=**1**（逐字节复制，用户拷贝构造**从未被调用**） |
+
+日志还写着"平凡拷贝（**无用户拷贝构造**，按布局 memcpy）"—— 事实上用户写了，
+只是判据根本没看。另两个连带的静默算错：
+
+```cpp
+struct Inner { int v; Inner() { v = 5; } };
+struct Outer { Inner m; };
+Outer o; o.m.v   // clang 5 / 修前 minicc 0（合成默认构造不递归成员，另见边界）
+```
+
+**根因**：六大特殊成员（[class.ctor] 默认构造、[class.copy.ctor] 拷贝/移动构造、
+[class.copy.assign] 拷贝/移动赋值、[class.dtor] 析构）只实现了**默认构造与析构**
+（Sema 合成空体），中间四个既没有声明也没有调用点：
+
+- `visit(VarDeclStmt)` 的"同类左值初始化"分支**无条件**打 `isTrivialCopy`，
+  既不问"用户声明了拷贝构造吗"，也不问"成员可平凡复制吗"；
+- `visit(AssignStmt)` 的"同类赋值"分支**无条件**打 `isClassAssign`，逐字节复制；
+- 拷贝与移动构造**名字相同、形参个数相同**（都是 1），拷贝与移动赋值连名字都同为
+  `operator=` —— 所以"哪一个"这件事必须由声明上的标记决定，不能用名字区分。
+
+**修法**（判据单点）：
+
+1. `FunctionDecl::specialKind`（`include/ast.h`）：把"这是四大特殊成员里的哪一个"
+   落在声明上。用户写的拷贝/移动构造在 Sema 里也**打同一个标**（靠首形参的引用形态，
+   [class.copy.ctor]/1,5）⇒ 用户版本与合成版本共用一条判据。
+2. `SemanticAnalyzer::isTriviallyCopyable`（[class.prop]/1 简化版）：用户声明了析构
+   或任一特殊成员、或任一成员不可平凡复制 ⇒ **不可平凡复制**。
+3. 调用点按它二选一：平凡 ⇒ 就地逐字节复制（与修前逐字节一致，零行为变化）；
+   不平凡 ⇒ 回填符号、发真实调用（Sema 定名，CodeGen 只照办）。
+4. 合成函数的 `body` 是空块，逐成员复制由 CodeGen 的
+   `emitDefaultedSpecialMember` 按**对象布局**展开：类成员调它自己的拷贝构造、
+   标量成员 `rep movsb`（[class.copy.ctor]/9 的逐成员语义）。
+
+**边界（如实登记）**：
+
+- **移动构造/移动赋值的调用点当前不可达**：能写出"右值表达式"的形态里，
+  `T b = T(x);` 已走拷贝省略、`T b = f();` 已走 sret 拷贝省略（两者都比移动更优）；
+  `b = T();` 的空实参构造表达式在 minicc 里尚未被识别为构造调用（既有缺口）。
+  四个函数都**生成并发射**，符号、日志、汇编可观测，但"选中移动"要靠后续语法。
+- **用户手写 `operator=`** 需要 M0 运算符重载（parser 目前 `Expected ';' after field
+  declaration`）⇒ 赋值走的是**合成的**拷贝/移动赋值。
+- **模板实例类**（`Box<int>`）的特殊成员没有合成：实例化路径不经 `processClassDecl`，
+  `isTriviallyCopyable` 会因查不到声明表而判平凡 ⇒ 仍逐字节复制。
+- **合成的默认构造/析构仍不递归成员**（上表第二个例子）：它们合成得早、体是空块，
+  本批没有改动它们的语义 —— 归入 §0.2 L2 的下一步。

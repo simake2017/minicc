@@ -133,6 +133,15 @@ std::string CodeGen::generate(
     // 别处只引用，别处不算）。
     for (auto& f : functions) {
         if (f && !f->mangledName.empty()) m_funcBySymbol[f->mangledName] = f;
+        // 逐成员复制要调类成员的拷贝构造 —— 符号只在 Sema 定名处产生，这里只收表。
+        //  同名同参数个数的构造函数（拷贝 vs 移动）靠形参类型链区分，符号是有状态的，
+        //  CodeGen 自己拼必然拼错（lear/54/62 的老教训：身份只许算一次）。
+        if (f && !f->mangledName.empty()) {
+            if (f->specialKind == SpecialMemberKind::CopyCtor)
+                m_copyCtorSymbol[f->ownerClassName] = f->mangledName;
+            else if (f->specialKind == SpecialMemberKind::MoveCtor)
+                m_moveCtorSymbol[f->ownerClassName] = f->mangledName;
+        }
     }
 
     // ── 建立"类名 → 基类名"表：emitRTTI 的基类表要用（旧格式兼容路径）──
@@ -668,6 +677,15 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
         }
     }
 
+    // ── 编译器合成的拷贝/移动构造与拷贝/移动赋值：直接发射逐成员复制 ──
+    // 位置在构造函数分支【之后】：多态类的 _vptr 已由上面装好，逐字段复制不碰它
+    // （有 vtable 时首字段从偏移 8 开始）。声明体是空块，这里按 specialKind 展开。
+    if (func->isDefaulted && func->specialKind != SpecialMemberKind::None) {
+        emitDefaultedSpecialMember(func);
+        emit("");
+        return;
+    }
+
     // 函数体顶层类对象也登记在析构层中，正常落尾时逆序析构。
     // 提前 return 由 emitDtorsOnReturn 就近处理。
     m_blockDtorStack.push_back({});
@@ -712,6 +730,96 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
         emit("ret                           # 返回调用者（从栈上弹出返回地址）");
     }
     emit("");
+}
+
+// ═══ 合成特殊成员：逐成员复制（[class.copy.ctor]/9、[class.copy.assign]/4）═════
+// 定位：为 Sema 合成出来的拷贝/移动构造与拷贝/移动赋值发射函数体。
+// 锚点：clang 走的是 Sema 建好的 CXXCtorInitializer / 成员赋值表达式，再由
+//   CodeGen 的 CGClass.cpp:EmitCopyOrMoveConstructor 发射；本项目把"逐成员"
+//   这一步直接落在汇编层 —— 因为要复制的是【布局里的偏移】，而偏移只有 CodeGen
+//   手上有（m_classTypes）；用 AST 语句表达反而要凭空造 this-> / *this 的节点。
+// 动机：判据（谁该复制、平凡与否）全部在 Sema 收口，这里只做机械展开：
+//   标量成员 ⇒ 按宽度逐字节复制；类成员 ⇒ 调它自己的拷贝构造（不能位拷贝，
+//   它可能不是可平凡复制的类）。
+// demo：struct S{int v;};                       ⇒ 一条 rep movsb(4B)
+//       struct T{S s; int k;};                  ⇒ callq 拷贝构造(S) + rep movsb(4B)
+void CodeGen::emitDefaultedSpecialMember(const FuncDeclPtr& func) {
+    auto thisIt = m_localVars.find("this");
+    auto srcIt  = m_localVars.find("other");   // 合成函数的形参名统一叫 other
+    if (thisIt == m_localVars.end()) return;
+
+    const bool isCtor = func->specialKind == SpecialMemberKind::CopyCtor
+                     || func->specialKind == SpecialMemberKind::MoveCtor;
+    emitComment(std::format("defaulted {} {}::{} — 逐成员复制（{}）",
+        isCtor ? "constructor" : "assignment operator",
+        func->ownerClassName, func->name,
+        func->specialKind == SpecialMemberKind::CopyCtor ? "copy"
+            : func->specialKind == SpecialMemberKind::MoveCtor ? "move"
+            : func->specialKind == SpecialMemberKind::CopyAssign ? "copy-assign"
+            : "move-assign"));
+
+    // 源对象地址：形参槽里放的就是地址（类对象按地址传，见 emitArgument）。
+    if (srcIt != m_localVars.end()) {
+        emitMemberwiseCopyBody(m_currentClassType, thisIt->second, srcIt->second, 0);
+    }
+
+    // 返回值：构造函数返回对象地址（与既有构造约定一致）；operator= 返回 T&，
+    // 在汇编层同样是"对象地址"——引用就是地址（learn/59）。
+    emit(std::format("movq {}(%rbp), %rax     # 返回 this（构造=对象地址 / operator= 返回 T&）",
+        thisIt->second));
+    emit("leave                         # 恢复栈帧");
+    emit("ret                           # 返回调用者");
+}
+
+// 逐成员递归：字段是类且它自己有拷贝构造 ⇒ 调它；否则按字段宽度逐字节复制。
+// 不碰 _vptr：多态类的字段从偏移 8 起（布局已把 vptr 空洞留出）。
+void CodeGen::emitMemberwiseCopyBody(TypePtr clsType, int dstBase, int srcBase, int depth) {
+    if (!clsType || !m_classTypes || depth > 8) return;
+    auto it = m_classTypes->find(clsType->name);
+    if (it == m_classTypes->end()) return;
+    const ClassLayout& layout = it->second->classLayout;
+
+    for (auto& field : layout.fields) {
+        TypePtr ft = field.type;
+        while (ft && (ft->isConst() || ft->isReference())) {
+            ft = ft->isConst() ? ft->stripConst() : ft->referencedType;
+        }
+        if (field.size == 0) continue;
+
+        if (ft && ft->isClass()) {
+            auto ctorIt = m_copyCtorSymbol.find(ft->name);
+            if (ctorIt != m_copyCtorSymbol.end()) {
+                // rdi = 目标子对象，rsi = 源子对象 ⇒ 调用成员类的拷贝构造。
+                emit(std::format("movq {}(%rbp), %rdi     # 目标对象地址", dstBase));
+                emit(std::format("addq ${}, %rdi           # + 成员 .{} 偏移 {}",
+                    field.offset, field.bareName(), field.offset));
+                emit(std::format("movq {}(%rbp), %rsi     # 源对象地址", srcBase));
+                emit(std::format("addq ${}, %rsi           # + 成员 .{} 偏移 {}",
+                    field.offset, field.bareName(), field.offset));
+                emit(std::format("callq {}    # 成员 .{} 的拷贝构造（不可平凡复制）",
+                    asmSymbol(ctorIt->second), field.bareName()));
+                continue;
+            }
+        }
+        emitByteCopy(dstBase, srcBase, field.offset, field.size, field.bareName());
+    }
+}
+
+// 复制一段连续字节：dst/src 基址在 %rbp 槽里（槽里是【地址】，不是对象本体）。
+// 自研链接器只内置 malloc/free，memcpy 无定义可绑 ⇒ 用 rep movsb 展开，等价。
+void CodeGen::emitByteCopy(int dstBase, int srcBase, uint32_t fieldOffset, uint32_t size,
+                           const std::string& what) {
+    if (size == 0) return;
+    emit(std::format("movq {}(%rbp), %rdi         # 目标对象地址", dstBase));
+    if (fieldOffset)
+        emit(std::format("addq ${}, %rdi           # + 成员 .{} 偏移 {}",
+            fieldOffset, what, fieldOffset));
+    emit(std::format("movq {}(%rbp), %rsi         # 源对象地址", srcBase));
+    if (fieldOffset)
+        emit(std::format("addq ${}, %rsi           # + 成员 .{} 偏移 {}",
+            fieldOffset, what, fieldOffset));
+    emit(std::format("movq ${}, %rcx           # 成员 .{} 占 {} 字节", size, what, size));
+    emit("rep movsb                     # 逐字节复制成员（等价 memcpy）");
 }
 
 // 语句通过 AstVisitor 分派到对应 visit，避免重复维护节点类型判定。
@@ -1680,6 +1788,37 @@ void CodeGen::emitArgument(const ExprPtr& arg, bool passByRef) {
 }
 
 void CodeGen::visit(AssignStmt& stmt) {
+    // ── 不可平凡复制：发真实 operator= 调用（[class.copy.assign]）──
+    // 符号由 Sema 回填（拷贝/移动赋值同名同参数个数，只有 specialKind 分得清）。
+    // 调用约定与普通成员函数一致：rdi = this（目标对象地址），rsi = 源对象地址；
+    // 返回 T& 就是返回对象地址（引用在汇编层是地址，learn/59）。
+    if (!stmt.assignSymbol.empty()) {
+        emitComment(std::format("class assign via operator= {} ({} bytes)",
+            stmt.assignSymbol,
+            stmt.assignClassType ? stmt.assignClassType->toString() : "?"));
+
+        bool rhsIsTemp = stmt.value->kind == NodeKind::Call
+            && std::static_pointer_cast<CallExpr>(stmt.value)->isCtorCall;
+        if (rhsIsTemp) m_suppressTempDtor++;
+        if (rhsIsTemp || stmt.value->kind == NodeKind::Member) {
+            emitExpr(stmt.value);            // 临时对象 / 子对象：rax = 地址
+        } else {
+            emitClassAddress(stmt.value);    // 同类 Var：取址
+        }
+        if (rhsIsTemp) m_suppressTempDtor--;
+        emit("pushq %rax                  # 暂存源对象地址（求目标地址会踩 rax）");
+
+        emitClassAddress(stmt.target);       // 目标对象地址 → rdi
+        emit("movq %rax, %rdi             # this = 目标对象地址");
+        emit("popq %rsi                   # rsi = 源对象地址");
+        emit(std::format("callq {}    # 调用成员 operator=", asmSymbol(stmt.assignSymbol)));
+
+        if (rhsIsTemp) {
+            emitClassDtorCall(m_lastCtorTempClass, m_lastCtorTempOffset);
+        }
+        return;
+    }
+
     // 类实例赋值按对象布局逐字节复制，由 Sema 的 isClassAssign 标记决定。
     // 右值可为同类变量、成员子对象或构造临时对象；临时对象在复制后析构。
     if (stmt.isClassAssign) {

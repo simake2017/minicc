@@ -19,8 +19,8 @@
 | 指标 | 数值 |
 |---|---|
 | 核心代码（include + src） | 约 2.4 万行 C++20，全阶段中文日志 |
-| 单测 | **444** 例（googletest，断言不变量而非具体符号名） |
-| 集成测试 | **173** 份日志基线（编译日志 + 汇编全文 + 退出码 + 运行输出） |
+| 单测 | **453** 例（googletest，断言不变量而非具体符号名） |
+| 集成测试 | **174** 份日志基线（编译日志 + 汇编全文 + 退出码 + 运行输出） |
 | 学习文档 | docs/learn/ 01..62（每篇点名标准章节 + clang 源码对照表） |
 | 配套标准库 | ministl：vector / list / map / set（红黑树）/ 智能指针 / function / algorithm / ranges，与 std 随机对拍 |
 | 外部依赖 | 编译期零依赖；运行期借系统 `as` 产 .o，链接与运行时（_start + bump malloc）自研，**不依赖 libc/crt** |
@@ -123,6 +123,10 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
   （读 = 间接加载 / 写 = 间接存储）；引用形参在**调用点传地址**、被调点按别名解释
   （[learn/59](docs/learn/59-ref-alias.md)）★ const / 右值引用形参按值传（边界 B58）
 - 类：构造/析构/初始化列表、虚函数 + vtable + RTTI、public 继承与多继承布局、static 数据成员、类内类型别名
+- **六个特殊成员**（[class.copy.ctor] [class.copy.assign] [class.prop]）：默认构造 / 析构 /
+  拷贝构造 / 移动构造 / 拷贝赋值 / 移动赋值全部生成；**可平凡复制** ⇒ 就地逐字节，
+  **不可平凡复制** ⇒ 发真实调用（用户写的拷贝构造不再被静默绕过）
+  （[learn/63](docs/learn/63-special-members.md)）★ 移动版本的调用点待语法（见文档 §6 边界）
 - 模板限定表达式：`Box<int>::Inner::value`、`Box<int>::Inner::Deep::value`、`Box<int>::make(x)`；中间限定段必须是类型，静态调用不传 `this`
 - 函数：重载（类型链择优）、默认实参之外的常用形态、ADL 与限定名查找
 - 语句：if / while / do-while / for / switch-case-default / break / continue / 三元 `?:` / 逗号表达式
@@ -152,7 +156,7 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 
 ```bash
 ./build.sh                          # ① 0 警告
-ctest --test-dir build-linux -j6    # ② 444/444
+ctest --test-dir build-linux -j6    # ② 453/453
 ./logdiff.sh diff                   # ③ 172 份基线逐字节零漂移
 ```
 

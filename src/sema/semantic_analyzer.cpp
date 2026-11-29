@@ -1706,6 +1706,159 @@ static std::string memberMethodSymbolName(const std::string& owner,
     return sym;
 }
 
+// ═══ 隐式特殊成员：判据、识别、合成 ═══════════════════════════════════════════
+// 定位：把「六大特殊成员」（[class.ctor] / [class.copy.ctor] / [class.copy.assign]
+//   / [class.dtor]）里之前缺掉的四个补齐 —— 默认构造与析构早已合成，缺的是
+//   拷贝构造、移动构造、拷贝赋值、移动赋值。
+// 锚点：clang 的合成入口是 Sema::AddImplicitlyDeclaredMembers
+//   （clang/lib/Sema/SemaDeclCXX.cpp:14027 附近），逐个调
+//   DeclareImplicitCopyConstructor / DeclareImplicitMoveConstructor /
+//   DeclareImplicitCopyAssignment / DeclareImplicitMoveAssignment；
+//   "平凡 ⇒ 不发射"由 Type::isTriviallyCopyableType（clang/AST/Type.h）判，
+//   和本项目的 isTriviallyCopyable 同职。
+// 动机：本项目此前用两个"标志位"（VarDeclStmt::isTrivialCopy / AssignStmt::
+//   isClassAssign）**无条件**逐字节复制 —— 它把"平凡"当成了默认，于是用户
+//   自己写的拷贝构造也被静默绕过（实测 `S b = a;` clang 得 101、minicc 得 1）。
+//   判据必须回到 [class.prop]：**能不能按位复制**，而不是"想不想省事"。
+// demo：struct S { int v; };            ⇒ 平凡 ⇒ 拷贝初始化仍就地 memcpy（零漂移）
+//       struct S { S(const S& o){...} }; ⇒ 不平凡 ⇒ `S b = a;` 发 callq 用户拷贝构造
+
+// 用户写的是不是"本类的引用"形参（拷贝/移动构造的身份判据）。
+//  [class.copy.ctor]/1：首个形参是 X& / const X& / volatile X& ⇒ 拷贝构造；
+//  [class.copy.ctor]/5：是 X&& / const X&& ⇒ 移动构造。
+//  必须剥 cv 再比类名 —— `const S&` 的 referencedType 是 Const(S)。
+static bool isSelfRefParam(const TypePtr& paramType, const std::string& selfName,
+                           bool& outIsRvalue, std::string& outBaseName) {
+    if (!paramType || !paramType->isReference()) return false;
+    outIsRvalue = paramType->isRValueReference();
+    TypePtr base = paramType->referencedType;
+    while (base && base->isConst()) base = base->stripConst();
+    if (!base || !base->isClass()) return false;
+    outBaseName = unqualifiedName(base->name);
+    return outBaseName == unqualifiedName(selfName);
+}
+
+FuncDeclPtr SemanticAnalyzer::findSpecialMember(const ClassDeclPtr& decl,
+                                                SpecialMemberKind kind) {
+    if (!decl) return nullptr;
+    for (auto& m : decl->methods) {
+        if (m && m->specialKind == kind) return m;
+    }
+    return nullptr;
+}
+
+bool SemanticAnalyzer::hasUserDeclaredSpecial(const ClassDeclPtr& decl,
+                                              SpecialMemberKind kind) {
+    FuncDeclPtr m = findSpecialMember(decl, kind);
+    return m && !m->isDefaulted;
+}
+
+// [class.prop]/1 的"可平凡复制"判据（简化版）：类的拷贝可以按位完成吗？
+//  三条否定条件（任一成立即不平凡）：
+//   ① 用户声明了析构 —— 有副作用就可能要"拷贝前后"成对动作；
+//   ② 用户声明了任一拷贝/移动构造或赋值 —— 里面可能写了逐成员语义/深拷贝；
+//   ③ 有任何成员（含基类子对象）不平凡 —— 逐字节拷它会跳过它自己的构造。
+//  反向印证：clang 的 Sema::AddImplicitlyDeclaredMembers 也是先判
+//  "user-declared" 再判成员平凡性，两步同样不可或缺。
+bool SemanticAnalyzer::isTriviallyCopyable(const TypePtr& classType, int depth) {
+    if (!classType) return true;
+    TypePtr t = classType;
+    while (t && (t->isConst() || t->isReference())) {
+        t = t->isConst() ? t->stripConst() : t->referencedType;
+    }
+    if (!t || !t->isClass()) return true;   // 标量 / 指针：逐字节复制恒等价
+    if (depth > 32) return true;            // 递归防御：不完整类型链不再深挖
+
+    auto declIt = m_classDecls.find(t->name);
+    if (declIt != m_classDecls.end()) {
+        for (auto& m : declIt->second->methods) {
+            if (!m || m->isDefaulted) continue;              // 合成的不算"用户声明"
+            if (m->kind == NodeKind::Destructor) return false;  // ①
+            if (m->specialKind != SpecialMemberKind::None) return false;  // ②
+        }
+    }
+    for (auto& f : t->classLayout.fields) {
+        if (f.type && f.type->isClass() && !isTriviallyCopyable(f.type, depth + 1))
+            return false;                                    // ③ 成员
+    }
+    for (auto& base : t->classLayout.bases) {
+        auto bit = m_classTypes.find(base.baseClassName);
+        if (bit != m_classTypes.end() && !isTriviallyCopyable(bit->second, depth + 1))
+            return false;                                    // ③ 基类子对象
+    }
+    return true;
+}
+
+// 合成缺失的四个特殊成员：本类没有（用户也没写）就补一个默认化的。
+//  合成品 specialKind 已知、isDefaulted=true、body 是空块 —— 逐成员复制由
+//  CodeGen 按对象布局发射（形参是引用、返回是引用，用 AST 语句反而不直接）。
+void SemanticAnalyzer::synthesizeSpecialMembers(ClassDeclPtr decl) {
+    if (!decl) return;
+    TypePtr selfType = decl->classType ? decl->classType : Type::makeClass(decl->name);
+    const std::string ownName = unqualifiedName(decl->name);
+
+    // ① 先给【用户手写】的拷贝/移动构造打标 —— 不然后面 findSpecialMember 认不出，
+    //    会把用户版本当成"不存在"再合成一个同签名的（二义 + 符号撞车）。
+    for (auto& m : decl->methods) {
+        if (!m || m->kind != NodeKind::Constructor) continue;
+        if (m->parameters.size() != 1 || m->specialKind != SpecialMemberKind::None) continue;
+        bool isRval = false;
+        std::string baseName;
+        if (!isSelfRefParam(m->parameters[0].type, decl->name, isRval, baseName)) continue;
+        m->specialKind = isRval ? SpecialMemberKind::MoveCtor : SpecialMemberKind::CopyCtor;
+        std::cout << std::format(
+            "  [special] ★ {}{} 是用户声明的{}构造（[class.copy.ctor]/{}）\n",
+            decl->name, isRval ? "::" + ownName + "(" + ownName + "&&)" : "::" + ownName
+                + "(const " + ownName + "&)",
+            isRval ? "移动" : "拷贝", isRval ? "5" : "1");
+    }
+
+    // ② 补缺：四个里没有的合成出来。
+    struct Plan {
+        SpecialMemberKind kind;
+        TypePtr           param;
+        bool              isCtor;
+        const char*       label;
+    };
+    const std::vector<Plan> plans = {
+        {SpecialMemberKind::CopyCtor,
+         Type::makeLValueReference(Type::makeConst(selfType)), true, "拷贝构造"},
+        {SpecialMemberKind::MoveCtor,
+         Type::makeRValueReference(selfType), true, "移动构造"},
+        {SpecialMemberKind::CopyAssign,
+         Type::makeLValueReference(Type::makeConst(selfType)), false, "拷贝赋值"},
+        {SpecialMemberKind::MoveAssign,
+         Type::makeRValueReference(selfType), false, "移动赋值"},
+    };
+    for (const auto& p : plans) {
+        if (findSpecialMember(decl, p.kind)) continue;
+        FuncDeclPtr fn;
+        if (p.isCtor) {
+            auto ctor = std::make_shared<ConstructorDecl>();
+            ctor->name = ownName;                   // 名字是本类裸名（[class.ctor]/1）
+            ctor->returnType = Type::makeVoid();
+            fn = ctor;
+        } else {
+            auto assign = std::make_shared<FunctionDecl>();
+            assign->name = "operator=";             // 返回 T&：引用返回 = 返回对象地址
+            assign->returnType = Type::makeLValueReference(selfType);
+            fn = assign;
+        }
+        fn->ownerClassName = decl->name;
+        fn->parameters.push_back(Parameter{"other", p.param});
+        fn->specialKind = p.kind;
+        fn->isDefaulted = true;
+        fn->location = decl->location;
+        fn->body = std::make_shared<BlockStmt>();   // 空体：CodeGen 按 specialKind 展开
+        decl->methods.push_back(fn);
+        std::cout << std::format(
+            "  [special] ★ {} 未声明{} ⇒ 合成 {}({})\n",
+            decl->name, p.label,
+            p.isCtor ? ownName : std::string("operator="),
+            p.param ? p.param->toString() : "?");
+    }
+}
+
 // 类语义分析建立成员类型、基类子对象、字段布局、虚表与 RTTI。
 // 布局阶段保存方法声明句柄，符号在函数注册时统一确定。
 // 参考：clang/lib/AST/RecordLayoutBuilder.cpp、VTableBuilder.cpp。
@@ -2079,6 +2232,7 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
         defaultCtor->ownerClassName = decl->name;
         defaultCtor->returnType = Type::makeVoid();
         defaultCtor->isDefaultCtor = true;
+        defaultCtor->isDefaulted = true;
         defaultCtor->body = std::make_shared<BlockStmt>();
         decl->methods.push_back(defaultCtor);
     }
@@ -2088,9 +2242,15 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
         defaultDtor->ownerClassName = decl->name;
         defaultDtor->returnType = Type::makeVoid();
         defaultDtor->isDefaultDtor = true;
+        defaultDtor->isDefaulted = true;
         defaultDtor->body = std::make_shared<BlockStmt>();
         decl->methods.push_back(defaultDtor);
     }
+
+    // ── 合成四大特殊成员（[class.copy.ctor]/[class.copy.assign]）──
+    // 必须在"注册方法"循环之前：那一个循环负责 registerFunction（定符号），
+    // 合成品与用户写的方法走同一条登记与定名路径。
+    synthesizeSpecialMembers(decl);
 
     // ── 校验构造函数初始化列表 ──
     // 目标类（基类 / 类类型字段）的认法走公用判据 resolveCtorInitTarget ——
@@ -2148,6 +2308,17 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
 
         // 虚表槽保存方法声明句柄；符号取自 registerFunction 回填的 mangledName。
         // 类型解析前后不重复定名，避免虚表引用与定义符号不一致。
+        //
+        // 覆写签名 = 槽位名 + 形参类型链（★ 返回类型不参与）。这正好是 clang 覆写判据
+        // 的第一步：`clang/lib/Sema/SemaOverload.cpp:1672 IsOverride`（名字 + 形参 + cv/ref）。
+        // 第二步是返回类型必须【相同或协变】，由单独一次调用完成：
+        // `clang/lib/Sema/SemaDeclCXX.cpp:9297 CheckOverridingFunctionReturnType`。
+        // ★ 本实现没有第二步（BUGS.md B65）⇒ clang 拒收的同名同参异返回类型被静默当覆写：
+        //   struct B { virtual int f(){return 1;} }; struct D : B { double f(){return 2;} };
+        //   ⇒ clang: conflicting return type 'double' vs 'int' / minicc: rc=0，vtable[0]=D_f
+        //   （协变返回 B* / D* 同理：能过不是判对，是根本没判）。
+        // ★ 补第二步时注意：此处形参类型尚未 resolveType（registerFunction:2447 才做），
+        //   返回类型比对要走 Type::equals，不能比 toString 文本。
         std::string selfSignature = paramTypeChain(method->parameters);
 
         // Override 检测：即使没有 virtual 关键字，也检查是否覆写基类虚函数
@@ -3080,16 +3251,43 @@ void SemanticAnalyzer::visit(VarDeclStmt& decl) {
                 }
             }
         }
-        // 同类左值初始化且无用户拷贝构造时执行平凡复制，如 `Box<int> b = a;`。
-        // 保留初始化式，不能退回无初始化的默认构造路径。
+        // 同类左值初始化：走拷贝构造还是就地按位复制，由 [class.prop] 的平凡性判据分流。
+        //  平凡（无用户特殊成员、成员也平凡）⇒ 逐字节复制等价于平凡拷贝构造，
+        //    且 clang 对这种情形也不发射函数调用 —— 保持既有代码形状（零漂移）。
+        //  不平凡 ⇒ 必须发真实调用：用户写的拷贝构造里可能藏着逻辑（实测旧实现
+        //    无条件按位复制，`S b = a;` 把 `v = o.v + 100` 整个跳过，静默算错）。
         else if (bareForClass(type)->isClass() && initType && bareForClass(initType)->isClass()
                  && bareForClass(type)->equals(bareForClass(initType))
                  && (decl.initializer->kind == NodeKind::Var
                      || decl.initializer->kind == NodeKind::Member)) {
-            decl.isTrivialCopy = true;
-            std::cout << std::format(
-                "  [ctor] ★ {} : {} = {} ⇒ 平凡拷贝（无用户拷贝构造，按布局 memcpy）\n",
-                decl.name, type->toString(), initType->toString());
+            if (isTriviallyCopyable(bareForClass(type))) {
+                decl.isTrivialCopy = true;
+                std::cout << std::format(
+                    "  [ctor] ★ {} : {} = {} ⇒ 平凡拷贝（可平凡复制，按布局 memcpy）\n",
+                    decl.name, type->toString(), initType->toString());
+            } else {
+                // 目标符号由 Sema 选定并回填（CodeGen 不自己拼符号）—— 拷贝构造名字
+                // 与移动构造同为类名，只有 specialKind 分得清（[class.copy.ctor]/1,5）。
+                FuncDeclPtr copyCtor;
+                auto clsIt = m_classDecls.find(bareForClass(type)->name);
+                if (clsIt != m_classDecls.end())
+                    copyCtor = findSpecialMember(clsIt->second, SpecialMemberKind::CopyCtor);
+                if (copyCtor) {
+                    decl.ctorArgs.push_back(decl.initializer);
+                    decl.initializer = nullptr;   // 改走构造调用路径，不再当"无初始化"
+                    decl.ctorSymbol = copyCtor->mangledName;
+                    std::cout << std::format(
+                        "  [ctor] ★ {} : {} = {} ⇒ 调用拷贝构造 {}（类不可平凡复制）\n",
+                        decl.name, type->toString(), initType->toString(),
+                        copyCtor->mangledName);
+                } else {
+                    // 兜底：类没有声明表（实例化产物等）⇒ 仍按位复制，行为与旧版一致。
+                    decl.isTrivialCopy = true;
+                    std::cout << std::format(
+                        "  [ctor] ★ {} : {} = {} ⇒ 平凡拷贝（无拷贝构造声明，按布局 memcpy）\n",
+                        decl.name, type->toString(), initType->toString());
+                }
+            }
         }
     } else if (containsAuto(type)) {
         // 含占位符但无初始化式（`const auto x;` 同样要拦）
@@ -3406,12 +3604,36 @@ void SemanticAnalyzer::visit(AssignStmt& stmt) {
         targetType ? targetType->toString() : "?",
         valueType ? valueType->toString() : "?");
 
-    // 同类对象赋值由 Sema 标记，CodeGen 按布局逐字节复制。
-    // 例如 `b = a;`、`b = Box<int>(9);`；本实现不提供 operator= 重载。
+    // 同类对象赋值按平凡性分流（[class.prop] + [class.copy.assign]）：
+    //  平凡 ⇒ CodeGen 按布局逐字节复制（等价于平凡赋值运算符，零漂移）；
+    //  不平凡 ⇒ 发真实调用 operator=(const T&) / operator=(T&&)。
+    //  拷贝还是移动由【右值形态】定：临时对象是右值 ⇒ 移动赋值
+    //  （[over.match.best] 的引用绑定规则在这里被简化成"看形态"）。
     if (targetType && valueType && targetType->isClass()
         && targetType->equals(valueType)) {
-        stmt.isClassAssign = true;
-        stmt.assignClassType = targetType;
+        TypePtr cls = targetType;
+        while (cls && cls->isConst()) cls = cls->stripConst();
+
+        bool rhsIsTemp = stmt.value
+            && stmt.value->kind == NodeKind::Call
+            && std::static_pointer_cast<CallExpr>(stmt.value)->isCtorCall;
+
+        FuncDeclPtr op;
+        if (!isTriviallyCopyable(cls)) {
+            auto clsIt = m_classDecls.find(cls->name);
+            if (clsIt != m_classDecls.end()) {
+                op = findSpecialMember(clsIt->second, rhsIsTemp
+                    ? SpecialMemberKind::MoveAssign : SpecialMemberKind::CopyAssign);
+            }
+        }
+        if (op) {
+            stmt.assignSymbol = op->mangledName;
+            std::cout << std::format("  [assign] ★ {} 不可平凡复制 ⇒ 调用{}运算符 {}\n",
+                cls->name, rhsIsTemp ? "移动赋值" : "拷贝赋值", op->mangledName);
+        } else {
+            stmt.isClassAssign = true;
+            stmt.assignClassType = targetType;
+        }
     }
 }
 
