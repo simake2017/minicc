@@ -104,6 +104,9 @@ add_executable(unit_tests
     tests/unit/test_template_qualified_expr.cpp
     tests/unit/test_nested_class_ctor_identity.cpp
     tests/unit/test_special_members.cpp
+    tests/unit/test_access_control.cpp
+    tests/unit/test_ctor_return_type.cpp
+    tests/unit/test_member_name_scope.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp

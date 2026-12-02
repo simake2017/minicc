@@ -87,6 +87,12 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B61](#b61-m_classlocals-是平表同一函数里不同块的同名类对象互相串栈偏移) | `m_classLocals` 不随块退出清理 ⇒ 后一个块的同名类对象拿到前一个块的栈偏移（**静默算错**） | `src/codegen/codegen.cpp` `m_classLocals` 登记/清理 | 中（合法程序静默取错地址） | ⬜ 未修 |
 | [B65](#b65-覆写判定只用形参链返回类型不一致的覆写被静默接受) | 覆写检测只比「槽位名 + 形参类型链」，**不看返回类型** ⇒ clang 拒收的 `virtual int f()` / `double f()` 被当覆写接受（协变返回也从未校验） | `src/sema/semantic_analyzer.cpp:2151`（`paramTypeChain` 调用点） | 中（非法程序静默通过 + 槽位按错 ABI 解释） | ⬜ 未修 |
 | [B66](#b66-六个特殊成员只做了两个拷贝移动构造与拷贝移动赋值从不生成) | 六大特殊成员只做了默认构造与析构；`isTrivialCopy` / `isClassAssign` **无条件**逐字节复制 ⇒ 用户写的拷贝构造**从未被调用**（clang 101 / 修前 minicc 1，静默算错） | `src/sema/semantic_analyzer.cpp` 合成处 + 两个调用点分流；`src/codegen/codegen.cpp` 逐成员展开 | 高（静默算错） | ✅ 已修 |
+| [B68](#b68-合成的默认构造不调基类构造派生类成员读基类字段静默读到-0) | `struct B{int p; B(){p=5;} int getp(){return p;}}; struct D:B{}; D d; d.getp()` ⇒ clang 5 / minicc **0**：合成 `D::D()` 只建子对象、**不调 `B::B()`** ⇒ 基类字段从未初始化 | `src/sema/semantic_analyzer.cpp` 合成默认构造处 + `src/codegen/codegen.cpp` `emitDefaultedSpecialMember` | **大**（静默算错；每个带用户构造的基类都中招） | ⬜ 未修 |
+| [B67](#b67-访问控制整体缺失private--protected-成员被静默放行) | `class A { int v; };` 的 `v` 从类外 `a.v` 读写**静默放行**：AST 不采集 static/方法的 access、全仓无一处判据、使用点无检查（`AccessModifier` 只写不读） | `include/ast.h`（`StaticDataMember`/`FunctionDecl`）+ `src/sema/semantic_analyzer.cpp`（`inferMember` 五处、`inferCall` 两处） | **大**（每个 private/protected 成员；静默接受非法程序） | ✅ 已修 |
+| [B69](#b69-构造函数带返回类型未被拒收struct-t--int-t-静默通过) | `struct T { int T(); };` ⇒ clang 拒收 `constructor cannot have a return type`，minicc 宽松接受（rc=1 只是**链接期**找不到构造符号）；且「有无构造」判据里 `name == ownName` 这条名字兜底在为它兜底 | `src/parse/parser.cpp`（`parseMethodDecl` 缺 [class.ctor]/1 检查）+ `src/sema/semantic_analyzer.cpp:2228`（名字兜底） | 中（非法程序不被干净拒收；诊断落在链接期） | ✅ 已修 |
+| [B70](#b70-成员方法名在类外可裸调用编译通过运行-sigsegv) | `struct A{int v;A(){v=7;}int f(){return v;}}; int main(){return f();}` ⇒ clang `use of undeclared identifier 'f'` / minicc **编译 rc=0、运行 SIGSEGV**：成员方法占了 `m_functionMap` 的**裸名键**，类外裸调用直接命中并发射成员调用，`this` 从未被传 | `src/sema/semantic_analyzer.cpp`（`registerFunction` 的裸名键 + `inferCall` ④ 兜底） | **大**（非法程序静默通过 + 崩溃） | ✅ 已修 |
+| [B71](#b71-成员名在类外可裸用诊断退化到链接期) | `struct A{int f();}; int main(){int x = f;}` ⇒ clang `use of undeclared identifier 'f'` / minicc Sema 静默通过、落到 `[LINK ERROR]`：`inferVar` 的函数名兜底直接取裸名键的返回类型 | `src/sema/semantic_analyzer.cpp:3948`（`inferVar` ③） | 中（诊断退化到链接期） | ✅ 已修 |
+| [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
 
 > ★ **索引欠账（历史遗留，已补）**：B33、B37~B46 一度**未补进上表**（条目正文都在，
 > 只是索引没跟上）—— 本表自 B36 之后断档；2026-11-11 已把缺失行补齐。
@@ -4223,3 +4229,340 @@ Outer o; o.m.v   // clang 5 / 修前 minicc 0（合成默认构造不递归成�
   `isTriviallyCopyable` 会因查不到声明表而判平凡 ⇒ 仍逐字节复制。
 - **合成的默认构造/析构仍不递归成员**（上表第二个例子）：它们合成得早、体是空块，
   本批没有改动它们的语义 —— 归入 §0.2 L2 的下一步。
+
+---
+
+## B67. 访问控制整体缺失：private / protected 成员被静默放行
+
+- severity: high ｜ status: fixed ｜ related: `include/ast.h`（`StaticDataMember` /
+  `FunctionDecl` 补 access）, `src/sema/semantic_analyzer.cpp`（`checkMemberAccess` 判据单点）,
+  `docs/learn/64-access-control.md`, `docs/ROADMAP.md` §0.1 批 0-13
+
+**现象**（实测，clang++-18 对拍）：
+
+```cpp
+class A { int v; static int s; public: A() { v = 1; } int g() { return v; } };
+int main() { A a; return a.v; }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | `error: 'v' is a private member of 'A'`（rc=1） |
+| minicc（修前） | **rc=0 静默通过**，运行 rc=1 |
+
+`class` 的默认访问级别就是 private —— parser 自己写着 `decl->currentAccess =
+AccessModifier::Private`（类体逐成员取 `access = decl->currentAccess`）。所以这不是边角：
+**每一个没写 `public:` 的 class 成员，从类外都能静默读写**。
+
+**根因**：三层同时缺，缺哪一层都判不动。
+
+1. **采集**：`FieldInfo::access`（`src/ast/type.h:75`）有，但 `StaticDataMember`
+   （`include/ast.h:804`）与 `FunctionDecl`（`include/ast.h:608`）**都没有** access 字段 ——
+   parser 手里的 `access` 变量在静态分支 / 方法分支被直接丢掉（`parseMethodDecl` 的形参
+   还写成 `AccessModifier /*access*/`，注释掉了名字）。
+2. **判据**：全仓 `AccessModifier` 只在 `src/parse/parser.cpp` 里**写**、在 AST 里**存**，
+   **没有任何一处读它做判定**（`grep AccessModifier src/ include/` 除 parser 只剩 enum 定义）。
+3. **使用点**：`inferMember` 的字段 / static / 方法三条查得通路、`inferCall` 的成员调用通路，
+   全是"查到就用"。
+
+★ 与 B62（static 成员日志打印空名）同源观察：parser 那条分支 `push_back(std::move(sm))`
+之后才读 `sm.name` —— 同一条分支把 access 也一起丢了。**仓促写下的分支会同时丢好几样东西**。
+
+**修法**（判据单点）：
+
+1. **采集补两处**：`StaticDataMember::access`、`FunctionDecl::access`；parser 在静态分支 /
+   方法分支 / 构造函数 / 析构函数 / 成员模板方法分支各填一次。
+2. **判据只有一处** `SemanticAnalyzer::checkMemberAccess(declClass, declAccess, member, loc)`：
+   - `public` ⇒ 放行；
+   - 使用方类 == 声明类（含嵌套类链）⇒ 放行（[class.access]/1「同一个类的成员」）；
+   - `protected` 且使用方类派生自声明类 ⇒ 放行（[class.protected]/1 简化版）；
+   - 其余 ⇒ 报 clang 原文案 `'x' is a private member of 'A'` /
+     `'x' is a protected member of 'A'`。
+   ★「使用方类」直接取 `m_currentClassName`（`analyzeFunctionBody` 已就位，
+   `semantic_analyzer.cpp:2616-2622`），不另开一份上下文。
+3. **使用点七处**：`inferMember` 的 ① type-access 静态名 ② 限定名 `obj.Q::m` ③ 裸字段
+   ④ 对象取 static ⑤ 成员方法；`inferCall` 的 ⑥ 成员方法决议 ⑦ 成员模板实例化。
+4. **static 的 access 从哪来**：`Symbol` 不带 access（它是符号，不是声明）⇒ 另设
+   `findStaticDataMember(cls, member, &declClass)` 沿基类链查**声明**表
+   （`ClassDecl::staticDataMembers`）。★ 与「定义登记不看 access」分工一致：
+   **符号表管存在，声明表管可见性**。
+
+**边界（如实登记，不在本批）**：
+
+- **继承访问级别**仍被 parser 拒收（`private` / `protected` 继承 ⇒ "not implemented"，
+  `parser.cpp:1416-1426`）⇒ `protected` 只在「本类直接继承 public 基类」这一形态下可达。
+- **friend 声明**未支持（parser 无 `friend class X;` 路径）。
+- **构造/析构函数的访问**（`A a;` 而 `A()` 是 private）未检查 —— 那是"选构造函数"的调用点
+  判据，与"取成员"不同源。
+- 类内**裸名**访问（成员函数里直接写 `v`）走 `inferVar` 的名字查找，不经 `checkMemberAccess`；
+  v1 不拦「派生类成员函数裸名访问基类 private」。
+
+**修复**（2026-11-29，ROADMAP §0.1 批 0-13）：
+
+1. **采集**：`StaticDataMember::access`、`FunctionDecl::access` 落地（`include/ast.h`）；
+   parser 在静态成员 / 方法 / 构造函数 / 析构函数 / 成员模板方法五处填 `access`
+   （`parseMethodDecl` 的形参名从 `AccessModifier /*access*/` 改回真名）。
+2. **判据单点**：`SemanticAnalyzer::checkMemberAccess(declClass, declAccess, member, loc)`
+   —— public 放行 / 同类放行 / 嵌套类前缀放行 / protected+派生放行，其余报 clang 原文案；
+   报错只点**裸名**（`A::sm` ⇒ `'sm'`），限定者由 "member of 'A'" 表达。
+3. **使用点八处**：`inferMember` 五处（type-access 静态 / 限定名 / 裸字段 / 对象取 static /
+   成员方法）+ `inferCall` 两处（重载冠军、`m_functionMap` 扁平键）+ `inferVar` 一处
+   （类外限定名 `A::s`）。★ 后两处是**实测抓出来的**：补完前六处后 `A::s` 与 `A::sm()`
+   **仍然放行** —— 它们的名字在全局符号表里是扁平键，名字解析根本不经过类作用域。
+4. **static 的 access 从声明表查**：新增 `findStaticDataMember(cls, member, &declClass)`
+   沿基类链查 `ClassDecl::staticDataMembers`；`Symbol` **故意不加** access
+   —— 符号表管存在，声明表管可见性。
+
+**回归结果**：
+
+- 单测 `tests/unit/test_access_control.cpp`（`AccessControl.*` **10 例**）全绿；
+- 集成正例 `tests/lang/test_basics_40_access_control.cpp`（7 检查点，与 clang 对拍 rc=0）
+  + 四个负例 `test_basics_{41,42,43,44}`（rc=1，文案逐字同 clang）；
+- ctest 453 → **467**（新增 10 单测 + 4 个子进程用例；集成 174 → **179** 份基线）；
+- 突变验证 `tools/verify-access-control-mutations.sh` **9/9** 单测侧变红、
+  **9/9** 集成侧同样变红（m1~m4 由正例+字段负例捕获，m5/m7 由 neg42（静态数据成员）
+  捕获，m6/m8 由 neg43（静态成员函数）捕获，m9 由 neg44（模板实例的成员访问）捕获）；
+- ★ **m9 的集成侧一度漏网**（实测记下来的）：前三个负例一个都不碰模板实例 ⇒
+  「克隆体不带 access」在集成侧全是 rc=1、看不出区别。补 neg44
+  `Box<int> b; b.priv();` 之后，m9 下它从 rc=1 变 rc=0 ⇒ 集成侧才真正承重。
+- ★ 全量 logdiff：既有 174 份集成日志**逐字节零漂移**（本批只加判据，不改任何既有输出）。
+
+**顺带登记**：**B68**（合成的默认构造不调基类构造 ⇒ 派生类读基类字段得 0）——
+写本批集成用例时撞出来的，与本判据无关，未修。
+
+---
+
+## B68. 合成的默认构造不调基类构造：派生类成员读基类字段静默读到 0
+
+- severity: high ｜ status: open ｜ related: `src/sema/semantic_analyzer.cpp`（合成默认构造）,
+  `src/codegen/codegen.cpp`（`emitDefaultedSpecialMember`）, BUGS.md B66（同族边界）,
+  docs/ROADMAP.md §0.2 L2
+
+**现象**（实测 2026-11-29，clang++-18 对拍）：
+
+```cpp
+struct B { int p; B() { p = 5; } int getp() { return p; } };
+struct D : B { };
+int main() { D d; return d.getp(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=**5** |
+| minicc | rc=**0**（基类字段从未被初始化） |
+
+**这不是"读基类字段"的错，是"构造顺序"的错**，三条旁证：
+
+```cpp
+// ① 派生类自己写一遍，读写都对（布局与偏移是一致的）
+struct D2 : B { int use() { p = 6; return p; } };      // minicc rc=6 = clang
+// ② 派生类写、基类方法读，也对（证明确实写在同一块内存）
+struct D3 : B { void set() { p = 9; } };  d.set(); d.getp();   // minicc rc=9 = clang
+// ③ 只有"基类构造写、派生类读"这条组合是 0 —— 中间缺的正是 B::B() 这次调用
+```
+
+**根因**：`struct D : B {}` 的默认构造由 Sema 合成，合成体是**空块**，
+CodeGen 的 `emitDefaultedSpecialMember` 只按对象布局逐字节复制/清零，
+**从不发起对基类构造函数的调用**。带用户构造的基类于是"声明了却没人调"。
+
+同一族还有一条已登记的边界（B66 末尾）：合成的默认构造**也不递归成员**——
+`struct Outer { Inner m; };` 里 `m` 的构造函数同样不跑。两者是同一个缺口的两半：
+**合成的默认构造没有"依次构造子对象（基类 + 成员）"这一步**。
+
+**修法方向**（未做，留 §0.2 L2）：
+
+1. 合成的默认构造体不能是"空块 + 逐字节"：要么让 Sema 合成时按
+   [class.base.init]/9 的 cascade 生成**初始化列表**（基类在前、成员按声明序），
+   要么让 CodeGen 的 `emitDefaultedSpecialMember` 按布局遍历时**先调基类构造**、
+   再对每个类类型成员调它的默认构造；
+2. 判据单点：**"这个子对象有用户构造吗"**只能有一处答案（与 B66 的
+   `isTriviallyCopyable` 同款：平凡 ⇒ 逐字节；不平凡 ⇒ 发真实调用）；
+3. 连带要看的：虚基类只由最派生类构造（[class.base.init]/7），现在还没有虚继承。
+
+**发现路径**：B67（访问控制）写集成用例时，`protected` 成员那一条用基类**字段**
+作载体 ⇒ minicc 跑出 0 而 clang 跑出 5，当场撞上。**写测试能撞出无关的静默缺陷**，
+这条是最近三批里的第二次（B66 也是这么撞出来的）。
+
+---
+
+## B69. 构造函数带返回类型未被拒收：`struct T { int T(); };` 曾静默通过（✅ 已修）
+
+- severity: medium ｜ status: **fixed** ｜ related: `src/parse/parser.cpp`（`parseFunctionDecl`）,
+  `src/sema/semantic_analyzer.cpp:2228`（「有无显式构造」的名字兜底）,
+  BUGS.md B67（发现路径）, docs/learn/64
+
+**现象**（实测 2026-11-29）：
+
+```cpp
+struct T { int T(); };
+int main() { T t; return 0; }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=1 `error: constructor cannot have a return type` |
+| minicc | rc=1，但**不是**语义诊断 —— 是 `[LINK ERROR] 链接失败`（`T::T` 未定义） |
+
+**根因**：`parseMethodDecl` 看到「名字 == 类裸名」时走的是**方法**分支（因为带了返回类型），
+造出普通 `FunctionDecl`；标准 [class.ctor]/1 要求这种形态**直接拒收**
+（"A constructor shall not have a return type"），parser 没有这条检查。
+
+**这条缺陷与本批（B67）的交集值得单记**：B67 落地后我去核对
+`semantic_analyzer.cpp:2221` 那两行 `method->name == ownName` 是不是死分支，
+实测「只留 kind」⇒ **ctest 467/467 + 179 份日志逐字节零差异**（合法程序里确实不承重），
+按计划可以删。但接着实测这条**非法**形态：
+
+| 「有无显式构造」的判据 | `struct T { int T(); };` |
+|---|---|
+| kind + 名字（现状） | rc=1（链接期找不到 `T::T`） |
+| 只留 kind（删名字兜底） | **rc=0 静默通过**（合成默认构造 ⇒ 编得过） |
+
+⇒ 那两行在合法路径上是死分支，在**非法路径**上却意外充当了拦截者。
+按「宁可响亮拒收，不可静默算错」**暂留**，并把注释改成实测事实
+（`semantic_analyzer.cpp:2215-2223`）。
+
+**修法（已做）**：
+
+1. **判据搬到 parser**：`parseFunctionDecl` 在「返回类型已吃下 + 名字 == 类裸名」时
+   报 clang 原文案（`src/parse/parser.cpp:1690` 附近）。只有这一层同时看得见
+   这两件事 —— 合法构造 `A() {}` 走 `parseConstructorDecl`，根本到不了这里。
+2. **Sema 的名字兜底随之删除**：`semantic_analyzer.cpp:2222` 起「有无显式构造」
+   只判 `kind == NodeKind::Constructor`（`kind` 由 `ConstructorDecl()` 的构造函数设，
+   `include/ast.h:707`；全仓七处造点类型全对）。
+   ★ 两次实测合起来才敢删：只删兜底而 parser 无检查 ⇒ 非法程序 **rc=0 静默通过**；
+   两条腿都装上 ⇒ 合法程序零漂移 + 非法程序干净拒收。
+3. **测试**：单测 `tests/unit/test_ctor_return_type.cpp`（`CtorDecl.*` 3 例：
+   拒收 / 不误伤 / ★ 合成判据只看 kind）+ 集成负例
+   `tests/lang/test_basics_45_ctor_return_type_error.cpp`（rc=1，位置 21:9 与文案双对拍 clang）；
+   突变验证 `tools/verify-ctor-decl-mutations.sh` **2/2**（单测侧与集成侧两侧全红）。
+   ★ 集成侧不能只看 rc：m1 下负例 rc 仍是 1（变成了链接期失败），
+   必须同时断言诊断含 `[Parse Error]` 与那句文案。
+4. **回归**：ctest 467 → **471**（3 单测 + 1 子进程）；集成 179 → **180** 份，
+   既有 179 份**逐字节零漂移**；build 0 警告；docs/learn/65。
+
+**发现路径**：用户指着 `semantic_analyzer.cpp:2221` 问「parser 的时候并没有设置这个
+kind 是构造吧？」—— 顺着查清 `kind` 由 `ConstructorDecl()` 的构造函数设
+（`include/ast.h:707`），全仓七处造点类型都对；再往下追"那名字兜底是不是多余的"，
+就撞上了这条。
+
+---
+
+## B70. 成员方法名在类外可裸调用：编译通过、运行 SIGSEGV（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`registerFunction` / `inferCall`）, BUGS.md B71/B72（同源三面）, docs/learn/66
+
+**现象**（实测 2026-11-29，clang++-18 对拍）：
+
+```cpp
+struct A { int v; A() { v = 7; } int f() { return v; } };
+int main() { return f(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | `error: use of undeclared identifier 'f'` |
+| minicc | 编译 rc=**0**，运行 rc=**139（SIGSEGV）** |
+
+不需要 this 的方法更隐蔽：`struct A { int f(int x) { return x + 100; } }; return f(5);`
+⇒ minicc 编译 rc=0、运行 rc=**100**（`A_f_1` 被当普通函数调用）。
+
+**根因**：`m_functionMap` 的键空间混用。`registerFunction` 里两行：
+
+```cpp
+m_functionMap[fullName] = decl;      // A::f（成员）/ f（自由函数）
+m_functionMap[decl->name]   = decl;  // ← 成员方法也占了裸名键
+```
+
+于是"裸名 `f`"这个键被**最后一个注册的声明**占据；`inferCall` 的 ④ 分支
+（"精确匹配一个都没有"时的兜底）只比参数个数就直接采用它并发射符号。
+对照符号表那边早就只登记自由函数（learn/62），**函数表漏了同一条规则**。
+
+**三条路同时中招**（B70/B71/B72 的共同病灶）：
+
+| 路径 | 表现 |
+|---|---|
+| `inferCall` ④（裸调用） | 类外裸调用成员方法 ⇒ 静默发射成员调用 |
+| `inferVar` ③（名字当值） | 类外裸用成员名 ⇒ 诊断退化到链接期（B71） |
+| `inferCall` 成员分支 | 类内裸调用**参数错位**（B72） |
+
+**修法**：
+
+1. **键空间收成一条规则**：删掉 `m_functionMap[decl->name] = decl;` ——
+   自由函数由 `fullName == name` 已覆盖，成员方法只留 `类::方法`，模板实例用 mangled。
+2. **两个入口合并成一段判决**：`a.f()` 与类内裸调用 `f()` 只差"搜索起点类从哪来"
+   （对象类型 vs `m_currentClassName`），重载决议/成员模板/参数诊断/访问检查共用一份。
+3. **裸调用改写成 `this->f(...)`**（B72 的修法）：语义上就是它；让 CodeGen
+   走成员访问的发射路径（`this -> %rdi`、实参右移），而不是在 CodeGen 里加特判。
+   静态方法不改写（没有 this）。
+
+**验证**：单测 `MemberNameScope.*` 5 例 + 集成负例 46/47 + 正例 48（rc=23 与 clang 对拍）；
+突变验证 `tools/verify-member-name-scope-mutations.sh` **3/3** 两侧全红；
+ctest 471 → **478**；集成 180 → **183** 份，既有 180 份**逐字节零漂移**；docs/learn/66。
+
+**发现路径**：用户核对 `registerFunction` 时问「一个类有多个同名方法怎么办，或者其他的类
+有重名方法」，随后直接指出「`semantic_analyzer.cpp:3948` 这些地方不是直接使用了？」
+—— 那一处正是我上一轮断言"目前没有"的、只经名字表不经决议的路径。
+
+---
+
+## B71. 成员名在类外可裸用：诊断退化到链接期（✅ 已修）
+
+- severity: medium ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp:3948`, BUGS.md B70
+
+```cpp
+struct A { int f() { return 1; } };
+int main() { int x = f; return x; }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | `use of undeclared identifier 'f'` |
+| minicc（修前） | Sema 静默通过（日志 `[resolve] 'f' → function`）⇒ `[LINK ERROR] 链接失败` |
+
+**根因**：`inferVar` 的第 ③ 级兜底"名字不是变量/字段/静态成员 ⇒ 那就当它是函数名"，
+直接 `m_functionMap.find(expr.name)` 取返回类型，不判作用域。键空间收敛（B70 的修法 1）
+之后这条兜底自动变正确 —— 裸名键只剩自由函数，类外裸用成员名查不到。
+该行**保留**：它仍然服务"函数名当值"（函数指针方向）的未来形态。
+
+**验证**：集成负例 47；突变 m1（恢复裸名键）下它重新变成"静默通过 + 链接期失败"。
+
+---
+
+## B72. 类内裸调用成员方法时实参错位：this 未传（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`inferCall` 成员分支的符号回填）, BUGS.md B70, docs/learn/66 §3.3
+
+```cpp
+struct A { int f(int x) { return x + 1; } int g() { return f(2); } };
+int main() { A a; return a.g(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=3 |
+| minicc（修前） | rc=**1** |
+
+```cpp
+struct B { int pf(int x) { return x * 3; } };
+struct D : B { int use() { return pf(4); } };   // 派生类裸调用基类方法
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=12 |
+| minicc（修前） | rc=**0** |
+
+**根因**：**CodeGen 看的是 callee 的形态，不是它的名字。** `f(2)` 在 AST 里是
+`VarExpr` callee，CodeGen 按普通函数发射（第一个实参进 `%rdi`）；而被调方
+`A::f(int)` 的第一个参数位置是 `this`，`x` 在 `%rsi` ⇒ **整体错位一个寄存器**。
+无参方法看不出（不读形参），所以此前一直没被发现。
+
+**修法**：Sema 命中成员方法后把 callee 改写成 `MemberExpr(this, "f")`
+（`makeThisMemberCallee`），与手写 `this->f(...)` 走同一条发射路径。
+静态方法不改写（无 this，普通函数约定一致）。
+
+**验证**：单测 `MemberNameScope.BareCallIsRewrittenToThisMemberCallee`（断言 **AST 形态**，
+比断言汇编文本稳）+ 派生类一例；集成正例 48（rc=23）。
+★ 突变 m3（删掉改写）的集成侧证据是**运行** rc 从 23 变 10 —— 编译 rc 照样是 0。

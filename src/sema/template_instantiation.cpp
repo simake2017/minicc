@@ -539,6 +539,7 @@ ClassDeclPtr TemplateInstantiator::instantiate(
         cloned.name = sm.name;
         cloned.type = substituteType(sm.type, subst);
         cloned.isConstexpr = sm.isConstexpr;
+        cloned.access = sm.access;           // 可见性随声明克隆（[class.access]）
         if (sm.initializer) {
             cloned.initializer = cloneExpr(sm.initializer, subst);
         }
@@ -995,6 +996,7 @@ FuncDeclPtr TemplateInstantiator::cloneMethod(
     newMethod->isVirtual = method->isVirtual;
     newMethod->isStatic = method->isStatic;
     newMethod->isOverride = method->isOverride;
+    newMethod->access = method->access;   // 访问级别随声明一起克隆（[class.access]）
     newMethod->ownerClassName = newClassName;
     newMethod->location = method->location;
 
@@ -1057,6 +1059,7 @@ ClassDeclPtr TemplateInstantiator::cloneNestedClass(
         c.name = sm.name;
         c.type = substituteType(sm.type, subst);
         c.isConstexpr = sm.isConstexpr;
+        c.access = sm.access;                // 可见性随声明克隆（[class.access]）
         if (sm.initializer) c.initializer = cloneExpr(sm.initializer, subst);
         cloned->staticDataMembers.push_back(std::move(c));
     }

@@ -624,6 +624,10 @@ struct FunctionDecl : Declaration {
     std::string          mangledName;     // 符号修饰后的名字（阶段4填充）
     std::string          ownerClassName;  // 所属类名（如果是成员函数）
 
+    // 访问级别（[class.access]）：vtable 槽、符号定名、定义登记都不看它；
+    // 只有"从类外取到这个成员"的使用点才判（SemanticAnalyzer::checkMemberAccess）。
+    AccessModifier       access = AccessModifier::Public;
+
     // ── 隐式特殊成员（[class.copy]/[class.dtor]）───────────────────────────
     // 定位：specialKind 非 None ⇒ 这是"拷贝/移动"轴上的四个特殊成员之一。
     // 锚点：clang 同信息落在 CXXMethodDecl 的 getCopyConstructorType 一类查询上，
@@ -806,6 +810,9 @@ struct StaticDataMember {
     TypePtr     type;
     ExprPtr     initializer;      // 类内初始化式（可空 ⇒ 等类外定义给存储）
     bool        isConstexpr = false;
+    // 访问级别（[class.access]）：只在【使用点】判，定义登记不看它。
+    // 与 FieldInfo::access 同口径；parser 的 access 变量在静态分支被丢过（BUGS.md B67）。
+    AccessModifier access = AccessModifier::Public;
 };
 
 // 前置声明：ClassDecl 内部要持有嵌套类的 shared_ptr（见下方 nestedClasses）。

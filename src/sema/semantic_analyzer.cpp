@@ -2212,16 +2212,23 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
     //   用户写的 ctor 名来自源码 token（天然裸名）—— 合成侧若照抄登记名，
     //   同一个类就有了两种符号形态（实测 "Outer::Mem_int_Outer::Mem_int"
     //   vs "Outer::Inner_Inner"，docs/learn/62）。
-    //   名字分支（method->name == ownName）只是 kind 判据的兜底：parser 一定会
-    //   设 kind，两者口径一致时才不会一边真一边假。
+    // ★ kind 是【唯一】判据，不按名字认：节点类型即身份 ——
+    //   ConstructorDecl() / DestructorDecl() 的构造函数里就写着 kind
+    //   （include/ast.h:707 / :721），全仓七处造点（parser.cpp:1346/1370、
+    //   合成 :1837/:2230/:2240、模板克隆 :971/:989）都造的是对的类型。
+    //   按名字认（name == ownName）曾经是这里的兜底，2026-11-29 连根删除：
+    //   它在合法程序里恒不承重（实测零差异），拦下的唯一形态是 `struct T { int T(); };`
+    //   —— 而那条已由 parser 按 [class.ctor]/1 在更上游拒收（BUGS.md B69）。
+    // demo：struct S { S(int); };   ⇒ kind=Constructor ⇒ 不再合成默认构造
+    //       struct S { int v; };    ⇒ kind=Field      ⇒ 合成 S() 与 ~S()
     const std::string ownName = unqualifiedName(decl->name);
     bool hasExplicitCtor = false;
     bool hasExplicitDtor = false;
     for (auto& method : decl->methods) {
-        if (method->kind == NodeKind::Constructor || method->name == ownName) {
+        if (method->kind == NodeKind::Constructor) {
             hasExplicitCtor = true;
         }
-        if (method->kind == NodeKind::Destructor || method->name == "~" + ownName) {
+        if (method->kind == NodeKind::Destructor) {
             hasExplicitDtor = true;
         }
     }
@@ -2625,8 +2632,13 @@ void SemanticAnalyzer::registerFunction(FuncDeclPtr decl) {
         ? decl->name
         : decl->ownerClassName + "::" + decl->name;
 
+    // ★ 键必须唯一标识一个声明：自由函数用裸名（fullName == name 时已覆盖），
+    //   成员方法【只】用 `类登记名::方法名`，模板实例用 mangled。
+    //   曾经这里还有一行 m_functionMap[decl->name] = decl; —— 让成员方法也占裸名键，
+    //   于是"类外裸调用成员方法"能被名字表命中，静默发射成员调用（this 未传 ⇒
+    //   SIGSEGV，BUGS.md B70）。成员方法的可达路径是类作用域查找，
+    //   与 `a.f()` 共用 findMethodInClass（判据单点）。
     m_functionMap[fullName] = decl;
-    m_functionMap[decl->name] = decl;
     m_functions.push_back(decl);
 
     // 设置 mangled name
@@ -3858,6 +3870,19 @@ TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
     // 1. 查符号表（从当前作用域向外搜索）
     Symbol* sym = m_symbolTable.lookup(expr.name);
     if (sym) {
+        // [class.access]：`A::s` 在全局符号表里是【扁平键】，名字解析绕过类作用域 ⇒
+        // 类外的限定名在这里也要补一次可见性判据（与 inferMember 同一个函数）。
+        // 例：class A { static int s; }; int main(){ return A::s; }
+        //     ⇒ clang: 's' is a private member of 'A'
+        if (auto sep = expr.name.rfind("::"); sep != std::string::npos) {
+            const std::string qualifier = expr.name.substr(0, sep);
+            const std::string member    = expr.name.substr(sep + 2);
+            std::string declCls;
+            if (const StaticDataMember* sm =
+                    findStaticDataMember(qualifier, member, &declCls)) {
+                checkMemberAccess(declCls, sm->access, member, expr.location);
+            }
+        }
         TypePtr resolvedType = sym->type;
 
         // 如果是类类型，返回注册表中的完整类型（包含布局信息）
@@ -4162,18 +4187,50 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     // 别的类的方法，返回类型/参数全错。对照 clang：成员调用走 UnqualifiedIdExpr 的
     // 类作用域限定查找（BuildMemberCallExpr → LookupMember），普通名字查找只是兜底。
     // 前提：先补推导 callee 成员表达式，拿到 mem->object 的 resolvedType。
+    // 两个入口共用同一段判决，只差"搜索起点类"从哪来：
+    //   ① `a.f()`：从对象类型来（MemberExpr 的 object 推导）；
+    //   ② 类内裸调用 `f()`：从【当前类作用域】来（[basic.lookup.unqual]/7：
+    //      非限定查找先查类作用域含基类，找到即停）。这条以前靠 m_functionMap 的
+    //      裸名键凑合，与"类外裸调用成员名"共用一条路 ⇒ 后者静默通过并崩溃（B70）。
+    std::string   memberCallClass;   // 非空 ⇒ 走"类 → 方法表"这条判决
+    std::shared_ptr<MemberExpr> memberCallee;  // 裸调用时为 null（符号回填走 calleeVar->name）
     if (expr.callee->kind == NodeKind::Member) {
-        auto mem = std::static_pointer_cast<MemberExpr>(expr.callee);
-        if (!mem->object->resolvedType) {
+        memberCallee = std::static_pointer_cast<MemberExpr>(expr.callee);
+        if (!memberCallee->object->resolvedType) {
             m_inferDepth++;
-            inferType(mem->object);
+            inferType(memberCallee->object);
             m_inferDepth--;
         }
-        TypePtr objType = mem->object->resolvedType;
+        TypePtr objType = memberCallee->object->resolvedType;
         if (objType && objType->isPointer()) objType = objType->pointeeType;
-        if (objType && objType->isClass()) {
+        if (objType && objType->isClass()) memberCallClass = objType->name;
+    } else if (calleeVar && !m_currentClassName.empty()
+               && funcName.find("::") == std::string::npos) {
+        // ★ 只对【当前类是合法作用域】的情形生效：类外（m_currentClassName 为空）
+        //   或限定名（`A::sm`，另走 fullName 键）都不进这条。
+        memberCallClass = m_currentClassName;
+    }
+    // 类内裸调用 `f(...)` 在语义上等价于 `this->f(...)`。这里把它改写成成员访问形态：
+    // CodeGen 对 VarExpr callee 按【普通函数】发射（实参从 %rdi 起），而被调方的
+    // 第一个参数是 this ⇒ 带参调用整体错位（实测 `f(2)` 得 1 而非 3，BUGS.md B72）。
+    // 写成 MemberExpr 后与 `this->f(...)` 走同一条发射路径，判据天然单点。
+    auto makeThisMemberCallee = [&](const std::string& name, const std::string& sym,
+                                    const SourceLocation& loc) -> ExprPtr {
+        auto thisVar = std::make_shared<VarExpr>("this");
+        thisVar->location = loc;
+        if (auto ct = m_classTypes.find(m_currentClassName); ct != m_classTypes.end()) {
+            thisVar->resolvedType = Type::makePointer(ct->second);
+        }
+        auto mem = std::make_shared<MemberExpr>(thisVar, name, /*isArrow=*/true);
+        mem->isMethodCall         = true;
+        mem->resolvedCalleeSymbol = sym;
+        mem->location             = loc;
+        return mem;
+    };
+
+    if (!memberCallClass.empty()) {
             // 搜索对象类及其所有基类（BFS）的方法
-            std::vector<std::string> searchQueue = {objType->name};
+            std::vector<std::string> searchQueue = {memberCallClass};
             std::set<std::string> searched;
             while (!searchQueue.empty()) {
                 std::string clsName = searchQueue.back(); searchQueue.pop_back();
@@ -4187,16 +4244,28 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                         // 真符号 —— Sema 给带参成员方法名加了"参数个数"后缀
                         // （IntVec_at_1 / IntVec_set_2），硬拼得到的是 IntVec_at。
                         // 虚调用不受影响：CodeGen 在前面的 vtable 分支就 return 了。
-                        if (mem->isTypeAccess && !method->isStatic)
+                        if (memberCallee && memberCallee->isTypeAccess && !method->isStatic)
                             error("call to non-static member function without an object argument",
                                   expr.location);
+                        // [class.access]：`obj.m()` 与 `A::sm()` 共用一个方法命中判据。
+                        checkMemberAccess(
+                            method->ownerClassName.empty() ? clsName : method->ownerClassName,
+                            method->access, funcName, expr.location);
                         checkArgBinding(method);
-                        mem->resolvedCalleeSymbol = method->mangledName;
+                        if (memberCallee) {
+                            memberCallee->resolvedCalleeSymbol = method->mangledName;
+                        } else if (method->isStatic) {
+                            // 静态方法没有 this ⇒ 普通函数调用约定一致，按名字发射即可
+                            calleeVar->name = method->mangledName;
+                        } else {
+                            expr.callee = makeThisMemberCallee(funcName, method->mangledName,
+                                                               expr.location);
+                        }
                         std::cout << std::format(
                             "{}[call] {}.{}({} args) → {}    [class-scoped member call{}]\n",
-                            inferIndent(), objType->name, funcName, argTypes.size(),
+                            inferIndent(), memberCallClass, funcName, argTypes.size(),
                             method->returnType ? method->returnType->toString() : "?",
-                            clsName != objType->name ? std::format(" via '{}'", clsName) : "");
+                            clsName != memberCallClass ? std::format(" via '{}'", clsName) : "");
                         return method->returnType;
                     }
                     // ── 成员模板（[temp.mem]）：普通方法表里没有，查成员的模板表 ──
@@ -4211,14 +4280,26 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                             if (!inst) continue;   // 推导失败 ⇒ 试下一个同名成员模板
                             // 回填符号：CodeGen 的成员调用硬拼 `类名_方法名`，
                             // 而成员模板的多个实例各有符号，必须由这里指定。
-                            if (mem->isTypeAccess && !inst->isStatic)
+                            if (memberCallee && memberCallee->isTypeAccess && !inst->isStatic)
                                 error("call to non-static member function without an object argument",
                                       expr.location);
-                            mem->resolvedCalleeSymbol = inst->mangledName;
+                            // 可见性取【成员模板声明】（实例是克隆体，判据认源头）。
+                            checkMemberAccess(clsName,
+                                              mt->funcTemplate ? mt->funcTemplate->access
+                                                               : inst->access,
+                                              funcName, expr.location);
+                            if (memberCallee) {
+                                memberCallee->resolvedCalleeSymbol = inst->mangledName;
+                            } else if (inst->isStatic) {
+                                calleeVar->name = inst->mangledName;
+                            } else {
+                                expr.callee = makeThisMemberCallee(funcName, inst->mangledName,
+                                                                   expr.location);
+                            }
                             std::cout << std::format(
                                 "{}[call] {}.{}({} args) → {}    "
                                 "[member template instantiated]\n",
-                                inferIndent(), objType->name, funcName, argTypes.size(),
+                                inferIndent(), memberCallClass, funcName, argTypes.size(),
                                 inst->returnType ? inst->returnType->toString() : "?");
                             return inst->returnType;
                         }
@@ -4285,9 +4366,8 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                         searchQueue.insert(searchQueue.begin(), bn);
                 }
             }
-        }
-        // 类里没查到 → 落入下方既有路径（兼容既有行为与报错）
     }
+    // 类里没查到 → 落入下方既有路径（自由函数 / ADL / 模板）
 
     // [basic.lookup.unqual]/[basic.lookup.argdep]：普通查找与实参关联命名空间的候选合并后统一择优。
     // ADL 增加候选，不是普通查找失败后的备用入口。
@@ -4426,6 +4506,12 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     if (winner) {
         // 冠军必然已过引用绑定（上面的循环里 argsBindTo 是入选条件之一），
         //   故此处不再复查 —— 判据只留一处，避免"两处判据各自演化"的老毛病。
+        // [class.access] 是另一回事（不是形参绑定），照常在这里补：
+        // `A::sm()` 这类限定调用只经函数表，不经 inferMember。
+        if (!winner->decl->ownerClassName.empty()) {
+            checkMemberAccess(winner->decl->ownerClassName, winner->decl->access,
+                              funcName, expr.location);
+        }
         bool isAdl = winner->via.rfind("ADL", 0) == 0;
         std::cout << std::format(
             "{}[call] {}({} args) → {}    [{}{}：形参类型精确匹配]\n",
@@ -4443,6 +4529,11 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     // ── ④ 退回既有路径：精确匹配一个都没有 ──
     if (it != m_functionMap.end()) {
         if (it->second->parameters.size() == argTypes.size()) {
+            // [class.access]：限定调用 `A::sm()` 命中函数表的扁平键，同样要过可见性。
+            if (!it->second->ownerClassName.empty()) {
+                checkMemberAccess(it->second->ownerClassName, it->second->access,
+                                  funcName, expr.location);
+            }
             checkArgBinding(it->second);   // 引用绑定检查后，限定调用也须改写为选定声明的发射符号，不能保留源码拼写。
             if (calleeVar && !it->second->mangledName.empty()
                 && it->second->mangledName != funcName) {
@@ -5280,6 +5371,70 @@ bool SemanticAnalyzer::isClassOrBaseOf(const std::string& derived,
     return false;
 }
 
+// [class.access]：使用点的可见性判据 —— **判定单点**，所有取成员的路径都只走这里。
+// 定位：回答"这个成员此刻能不能看"，不回答"它存不存在"（后者是符号表/声明表的事）。
+// 锚点：clang 把存取检查集中在 SemaAccess::CheckAccess（clang/lib/Sema/SemaAccess.cpp），
+//       由各使用点（SemaExprMember / SemaOverload / SemaLookup）在**决议之后**调用；
+//       定义登记（ActOnTagStartDefinition 挂成员）从不看 access。
+// 动机：若在定义登记处按 access 分叉（private 就不登记符号），同一个类换个访问级别
+//       就会让符号时有时无 —— 链接、查找、模板实例化全部跟着分裂。
+//       故：**符号表管存在，声明表管可见性，本函数是可见性的唯一判据**。
+// demo: class A { int v; public: int g(){ return v; } };   // g 内取 v ⇒ ①public? no;
+//       ②使用方 == 声明类 ⇒ 放行（clang rc=0）
+//       int main(){ A a; return a.v; }                      // 使用方是类外 ⇒ 报
+//       ⇒ error: 'v' is a private member of 'A'（与 clang 逐字一致）
+void SemanticAnalyzer::checkMemberAccess(const std::string& declClass,
+                                         AccessModifier declAccess,
+                                         const std::string& memberName,
+                                         const SourceLocation& loc) {
+    if (declAccess == AccessModifier::Public) return;          // ① public ⇒ 谁都能看
+
+    const std::string& userClass = m_currentClassName;         // 空 = 自由函数/类外
+    if (!userClass.empty()) {
+        if (userClass == declClass) return;                    // ② 同一个类的成员
+        // ③ 嵌套类：登记名以「声明类::」为前缀（Outer::Inner）。C++11 起嵌套类对
+        //    enclosing 类的成员享有同等访问权（[class.access]/1）。
+        if (userClass.size() > declClass.size() + 2 &&
+            userClass.compare(0, declClass.size(), declClass) == 0 &&
+            userClass.compare(declClass.size(), 2, "::") == 0) return;
+        // ④ protected：派生类的成员可访问基类的 protected 成员（[class.protected]/1
+        //    的"经派生类对象"部分未做，v1 只放行派生关系本身）。
+        if (declAccess == AccessModifier::Protected &&
+            isClassOrBaseOf(userClass, declClass)) return;
+    }
+
+    // 报错只点【裸名】：clang 对 `A::sm` / `obj.Q::m` 都只说 'sm' / 'm'，
+    // 限定者由后半句 "member of 'A'" 表达（限定名只是源码拼写，不是成员身份）。
+    std::string bare = memberName;
+    if (auto sep = bare.rfind("::"); sep != std::string::npos) bare = bare.substr(sep + 2);
+    error(std::format("'{}' is a {} member of '{}'", bare,
+                      declAccess == AccessModifier::Private ? "private" : "protected",
+                      declClass), loc);
+}
+
+// static 数据成员的身份在【声明】上（ClassDecl::staticDataMembers），不在符号表里 ——
+// 符号只证明"存在"，回答不了"谁能看"。沿基类链 BFS，与 findMethodInHierarchy 同序。
+// 找不到 ⇒ 合成成员（如 std::false_type::value，[meta.logical] 垫片）⇒ 调用方按 public 放行。
+const StaticDataMember* SemanticAnalyzer::findStaticDataMember(
+    const std::string& cls, const std::string& member, std::string* declClass) const {
+    std::vector<std::string> work = {cls};
+    std::set<std::string> visited;
+    while (!work.empty()) {
+        std::string cur = work.back();
+        work.pop_back();
+        if (!visited.insert(cur).second) continue;
+        auto it = m_classDecls.find(cur);
+        if (it == m_classDecls.end()) continue;
+        for (auto& sm : it->second->staticDataMembers) {
+            if (sm.name != member) continue;
+            if (declClass) *declClass = cur;
+            return &sm;
+        }
+        for (auto& bn : it->second->baseClassNames) work.push_back(bn);
+    }
+    return nullptr;
+}
+
 // 限定字段 `obj.Q::m` 与类内裸名共用定位规则，按声明来源确定归属基类子对象。
 // 只按字段名匹配会混淆多继承中的同名成员。
 SemanticAnalyzer::QualifiedLookupResult
@@ -5347,6 +5502,14 @@ FuncDeclPtr SemanticAnalyzer::findMethodInHierarchy(const std::string& className
 TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     if (expr.isTypeAccess) {
         TypePtr owner = resolveTypeQualifier(expr.object);
+        // [class.access]：`A::s` 与 `a.s` 是同一个成员的两种写法，可见性判据同源。
+        {
+            std::string declCls;
+            if (const StaticDataMember* sm =
+                    findStaticDataMember(owner->name, expr.memberName, &declCls)) {
+                checkMemberAccess(declCls, sm->access, expr.memberName, expr.location);
+            }
+        }
         int64_t value = 0;
         if (lookupStaticConst(owner->name, expr.memberName, value)) {
             expr.staticConstFolded = true;
@@ -5409,6 +5572,13 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
             }
             if (hit.statik) {
                 // 静态成员回填全局符号，CodeGen 走 RIP 寻址；读取时对象表达式仍求值并保留副作用。
+                {
+                    std::string declCls;
+                    if (const StaticDataMember* sm = findStaticDataMember(qualifier, member,
+                                                                         &declCls)) {
+                        checkMemberAccess(declCls, sm->access, member, expr.location);
+                    }
+                }
                 expr.resolvedStaticSymbol = hit.statik->name;
                 expr.memberName = member;
                 // 类内初始化的 static const（常量表命中）没有存储 —— 读取折叠成
@@ -5426,6 +5596,9 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
                 return hit.statik->type;
             }
             const FieldInfo* f = hit.field;
+            // 声明类 = 字段真正落在哪个子对象里（sourceClass 空 ⇒ 限定者自身）。
+            checkMemberAccess(f->sourceClass.empty() ? qualifier : f->sourceClass,
+                              f->access, member, expr.location);
             expr.resolvedFieldOffset = static_cast<int>(f->offset);
             expr.resolvedFieldSize   = f->size;
             expr.memberName = member;
@@ -5453,6 +5626,10 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     }
     auto fieldInfo = fieldMatches.empty() ? nullptr : fieldMatches.front();
     if (fieldInfo) {
+        // [class.access]：裸成员访问的可见性判据（声明类取字段的真实来源类）。
+        checkMemberAccess(fieldInfo->sourceClass.empty() ? actualType->name
+                                                         : fieldInfo->sourceClass,
+                          fieldInfo->access, expr.memberName, expr.location);
         std::cout << std::format(
             "{}[member] {}.{} → {}    (offset={}, size={})\n",
             inferIndent(),
@@ -5472,6 +5649,14 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
             work.pop_back();
             if (!visited.insert(cur).second) continue;
             if (Symbol* sym = m_symbolTable.lookup(cur + "::" + expr.memberName)) {
+                // 符号只说明"存在"；可见性要到声明表里查（Symbol 不带 access）。
+                {
+                    std::string declCls;
+                    if (const StaticDataMember* sm =
+                            findStaticDataMember(cur, expr.memberName, &declCls)) {
+                        checkMemberAccess(declCls, sm->access, expr.memberName, expr.location);
+                    }
+                }
                 expr.resolvedStaticSymbol = sym->name;
                 // 类内初始化的 static const（常量表命中）没有存储 —— 读取折叠成
                 // 字面量；从对象实际类起查（lookupStaticConst 沿基类链走）。
@@ -5495,6 +5680,9 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     // [class.member.lookup]：方法查找沿当前类及基类链进行，与调用候选查找共用规则。
     std::string declCls;
     if (auto method = findMethodInHierarchy(actualType->name, expr.memberName, &declCls)) {
+        // [class.access]：方法命中的访问判据（声明类取方法声明上的属主类）。
+        checkMemberAccess(method->ownerClassName.empty() ? declCls : method->ownerClassName,
+                          method->access, expr.memberName, expr.location);
         std::cout << std::format(
             "{}[member] {}.{}() → {}    (method{}{})\n",
             inferIndent(),

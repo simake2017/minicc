@@ -617,6 +617,23 @@ private:
                                                 const std::string& qualifier,
                                                 const std::string& member);
 
+    // ── 访问控制（[class.access]）判据单点 ────────────────────────────────
+    // 只回答"**能不能看**"，不回答"存不存在"：定义登记 / 符号定名 / vtable 槽
+    // 一律不看 access（否则同一个类换个访问级别，符号就会时有时无）。
+    // 「使用方类」取 m_currentClassName（analyzeFunctionBody 已就位），空 = 类外。
+    // 例：class A{int v;}; 类外 `a.v` ⇒ error: 'v' is a private member of 'A'
+    //     同一类内 `return v;` ⇒ 放行；派生类用 public 基类的 protected ⇒ 放行。
+    void checkMemberAccess(const std::string& declClass, AccessModifier declAccess,
+                           const std::string& memberName, const SourceLocation& loc);
+
+    /** 沿基类链查 static 数据成员的【声明】（ClassDecl::staticDataMembers）。
+     *  与 m_symbolTable 分工：符号表管存在（定义登记不看 access），本表管可见性。
+     *  declClass（可空）回填"在哪个类里声明的"。找不到返回 nullptr（合成成员如
+     *  std::false_type::value 没有声明 ⇒ 调用方按 public 放行）。 */
+    const StaticDataMember* findStaticDataMember(const std::string& cls,
+                                                 const std::string& member,
+                                                 std::string* declClass = nullptr) const;
+
     // ── static 数据成员（[class.static.data]；已知边界）────────────────────
     // 类外定义（`int A::count = 7;`，Parser 拼成 GlobalVarDecl{name="A::count"}）
     // 决议时登记：防"一个成员两个定义"（C++ 是 ODR 违规，链接器层面才爆）。

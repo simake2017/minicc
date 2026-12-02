@@ -1589,6 +1589,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
         // 1. 析构函数：[virtual] ~ClassName()
         if (check(TokenType::Tilde)) {
             auto dtor = parseDestructorDecl(decl->name, isVirtual);
+            dtor->access = access;   // [class.access]
             decl->methods.push_back(dtor);
             continue;
         }
@@ -1600,6 +1601,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             if (check(TokenType::LParen)) { // 构造方法
                 m_pos = saved;
                 auto ctor = parseConstructorDecl(decl->name);
+                ctor->access = access;   // [class.access]：使用点判可见性（BUGS.md B67）
                 decl->methods.push_back(ctor);
                 continue;
             }
@@ -1650,6 +1652,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
                 sm.type = smType;
                 sm.initializer = std::move(smInit);
                 sm.isConstexpr = m_pendingConstexpr;   // parseType 留下的前缀
+                sm.access = access;                    // [class.access]（BUGS.md B67）
                 m_pendingConstexpr = false;
                 //  static 数据成员登记进【类作用域】（值位）—— 它是类作用域的名字，
                 // 但【不占对象内存】（存储在类外定义，[class.static.data]）。
@@ -1685,7 +1688,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
 
 // 成员方法复用函数声明解析；virtual 标记由类成员入口传入。
 FuncDeclPtr Parser::parseMethodDecl(const std::string& ownerClass,
-                                     AccessModifier /*access*/) {
+                                     AccessModifier access) {
     bool isVirtual = false;
     if (check(TokenType::KwVirtual)) {
         advance();
@@ -1694,6 +1697,9 @@ FuncDeclPtr Parser::parseMethodDecl(const std::string& ownerClass,
 
     auto func = parseFunctionDecl(false, ownerClass);
     func->isVirtual = isVirtual;
+    // 访问级别落在声明上（[class.access]）：Parser 只记录，Sema 在使用点判
+    // （checkMemberAccess）。★ 与"名字/作用域即身份"同款分工 —— 采集与判定分开。
+    func->access = access;
 
     // 检查 override
     // override 出现在函数声明的末尾（在 { 或 ; 之前）
@@ -1721,6 +1727,22 @@ FuncDeclPtr Parser::parseFunctionDecl(bool isVirtual, const std::string& ownerCl
     // 函数名
     const Token& nameToken = expect(TokenType::Identifier, "Expected function name");
     decl->name = nameToken.text;
+
+    // [class.ctor]/1：构造函数不得有返回类型。
+    //   clang: ParseDeclarationSpecifiers → DeclSpec::setFunctionSpecConstructor 后
+    //          Sema::ActOnFunctionDeclarator 报 "constructor cannot have a return type"
+    //          （clang/lib/Sema/SemaDecl.cpp）；本实现落在唯一能同时看见
+    //          「返回类型已吃下」+「名字是类裸名」的位置。
+    // 为什么要这条检查：合法形态 `A() {}` 在成员循环里就走了 parseConstructorDecl，
+    //   根本到不了这里；能走到这儿的只有 `int A();` 这种非法写法 —— 它会被当成普通
+    //   方法造出 FunctionDecl，Sema 的「有无显式构造」判据只能靠名字兜底拦下，
+    //   诊断还落在链接期（`T::T` 未定义，BUGS.md B69）。
+    // demo：struct T { int T(); };   ⇒ constructor cannot have a return type（clang 同文案）
+    //       struct A { A clone(); }; ⇒ 名字不撞类裸名，正常方法
+    //       struct B { B(); };       ⇒ 走 parseConstructorDecl，不经过这里
+    if (!ownerClass.empty() && decl->name == unqualifiedName(ownerClass)) {
+        errorAt(nameToken, "constructor cannot have a return type");
+    }
 
     //  进函数作用域：函数名登记进【外层】作用域（值位），形参登记进
     // 函数作用域，函数体是它里面的一层块作用域。

@@ -36,10 +36,101 @@
 ## 当前主线任务
 
 ★ **待办不在本文件** —— 统一到 `docs/ROADMAP.md` §0（当前优先级 = 执行序）。新会话接手：**先读 §0 再选活**。
-★ **本文件只留"已完成"的台账**，且只留**最近 6 批的完整记录**（接手当前脉络要用的就是这几批）；★ **全量 52 批原文在 `docs/工作台账.md`**（每批的根因/修法/踩坑/边界都在那里，需要细节时读它）。
+★ **本文件只留"已完成"的台账**，且只留**最近 6 批的完整记录**（接手当前脉络要用的就是这几批）；★ **全量 58 批原文在 `docs/工作台账.md`**（每批的根因/修法/踩坑/边界都在那里，需要细节时读它）。
 ★ 下面的**历史索引表**一行一批，产物列指向 `docs/learn/NN` 与 `docs/BUGS.md` 的 B 编号 —— 按批号查详版，不必翻全文。
 
 ### 最近批次（完整记录）
+
+✅ **成员名字的作用域边界已完成（BUGS.md B70/B71/B72，docs/learn/66）** ——
+★ 起点是用户核对 `registerFunction` 时连问两句：「**一个类有多个同名方法怎么办，
+或者其他的类有重名方法**」→ 我盘了 `m_functionMap` 的键空间；紧接着用户指着
+`semantic_analyzer.cpp:3948` 说「**这些地方不是直接使用了？**」—— 那一处正是我上一轮
+断言"目前没有"的、**只经名字表不经重载决议**的路径，当场被打脸。
+① **病灶收敛到一行**：`m_functionMap[decl->name] = decl;` —— 成员方法也占了**裸名键**。
+七个读写点盘完（写 4：fullName / 裸名 / 内建 / 模板 mangled；读 4：inferVar / inferCall 的
+初筛、兜底、ADL 判空），三条路同时中招：**B70** 类外裸调用成员方法 ⇒ **编译 rc=0、运行
+SIGSEGV**（`this` 从未被传）；**B71** 类外裸用成员名 ⇒ 诊断退化到 `[LINK ERROR]`；
+**B72** 类内裸调用**实参错位** ⇒ `f(2)` 得 1（clang 3）、派生类 `pf(4)` 得 0（clang 12）。
+★ B72 是**修完 B70 才撞出来的**：路径改对了、符号也对了，但 CodeGen 看的是 callee 的
+**形态**不是名字 —— `VarExpr` callee 按普通函数发（实参从 `%rdi` 起），被调方第一个
+参数却是 `this` ⇒ 整体错位一个寄存器。无参方法看不出，所以潜伏至今。
+② **三条修法**：**(a)** 键空间唯一标识声明（删裸名键；自由函数由 `fullName == name` 已覆盖，
+成员只留 `类::方法`，模板实例用 mangled）；**(b)** `a.f()` 与类内裸调用**合并成一段判决**，
+只差"搜索起点类"从对象类型来还是从 `m_currentClassName` 来（重载决议/成员模板/参数诊断/
+访问检查共用一份，避免 B56 那种"另写一份随时间漂移"）；**(c)** 裸调用改写成
+`this->f(...)`（语义上就是它），让 CodeGen 走成员访问的发射路径 —— **不在 CodeGen 里加特判**；
+静态方法不改写（无 this）。
+③ **clang 对照**：`Sema::LookupUnqualified`（类作用域找到即停）/ `DiagnoseEmptyLookup`
+（文案逐字）/ `BuildCXXMemberCallExpr`（补隐式 this）/ `ActOnIdExpression`（直接造 MemberExpr）。
+测试 tests/unit/test_member_name_scope.cpp（`MemberNameScope.*` **5 例**，②' 断言的是
+**AST 形态** `callee->kind == Member` 而非汇编文本）+ 集成负例 46/47（rc=1，位置与文案双对拍）
++ 正例 48（rc=**23**）；突变验证 **3/3** 两侧全红（`tools/verify-member-name-scope-mutations.sh`；
+★ m3 的集成侧证据是**运行** rc 23 → 10，编译 rc 照样 0）。
+全量 ctest 471 → **478**；集成 180 → **183** 份（新增 3 份，其余**逐字节零漂移**）；build 0 警告。
+★ **踩了一个坑**：`logdiff.sh` 用的是**根目录 `./minicc`**（= `./build.sh` 产物），
+不是 `build-linux/minicc` —— 只 `cmake --build` 会留下旧二进制，基线存成旧结果
+（表现为基线里出现一行 "Segmentation fault"）。**存基线前先跑 `./build.sh`**。
+文档 docs/learn/66 + BUGS.md B70/B71/B72 + ROADMAP §0.1 批 0-16 ✅ + README 计数器。
+★ **边界**：类内裸调用只查"当前类 + 基类链"（外层命名空间的隐藏规则未覆盖）／
+`using Base::f;` 拉入的名字仍不支持／成员函数地址 `&A::f` 未支持／改写出的 `this` 恒为 `T*`（无 cv）。
+
+✅ **构造函数身份收口已完成（BUGS.md B69，docs/learn/65）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:2221` 问的那句「**parser 的时候并没有设置
+这个 kind 是构造吧？**」—— 核实：kind **不归 parser 管**，它写在 `ConstructorDecl()`
+的构造函数里（`include/ast.h:707`），全仓**七处造点**（parser 2 / 合成 3 / 克隆 2）类型全对。
+再往下问"那 `name == ownName` 兜底是不是死的"，两条实测合起来才定案：
+① 只留 kind ⇒ ctest 全绿 + 179 份日志**逐字节零漂移**（合法路径上它确实不承重）；
+② 但 `struct T { int T(); };`（clang 拒收 `constructor cannot have a return type`）
+从 rc=1 变 **rc=0 静默通过** ⇒ 那句兜底**不是多余，是唯一在拦非法形态的东西**，
+只是拦在链接期（`[LINK ERROR] T::T 未定义`）。
+⇒ 修法不是删兜底，而是**把判据搬到能看见返回类型的那一层**：
+`parseFunctionDecl` 在「返回类型已吃下 + 名字 == 类裸名」时报 clang 原文案
+（合法构造 `A() {}` 走 `parseConstructorDecl`，到不了这里）；兜底随之自然退场。
+测试 tests/unit/test_ctor_return_type.cpp（`CtorDecl.*` 3 例：拒收 / 不误伤 /
+★ 合成判据只看 kind —— 数**默认构造**而非全部构造，拷贝/移动构造也是 `ConstructorDecl`）
++ 集成负例 45（rc=1，21:9 与文案双对拍 clang）；突变验证 **2/2** 两侧全红
+（`tools/verify-ctor-decl-mutations.sh`；★ 集成侧不能只看 rc —— m1 下负例 rc 仍是 1，
+只是变成链接期失败，必须断言诊断含 `[Parse Error]` 与那句文案）。
+全量 ctest 467 → **471**；集成 179 → **180** 份（新增 1 份，其余**逐字节零漂移**）；build 0 警告。
+文档 docs/learn/65 + BUGS.md B69（open → fixed）+ ROADMAP §0.1 批 0-15 ✅ + README 计数器。
+
+✅ **访问控制已完成（BUGS.md B67，docs/learn/64）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:2166` 问的那句「**这个地方不需要考虑是不是 public 么**」
+—— 顺着查下去：**不是那一处漏了，而是全仓没有一处读 `AccessModifier`**。
+① **病灶**：`class A{int v; public: A(){v=1;}}; int main(){ A a; return a.v; }` ⇒ clang rc=1
+`'v' is a private member of 'A'` / 修前 minicc **rc=0 静默通过**（运行 rc=1）。
+`class` 默认 private 是 parser 自己就写着的事实（`currentAccess = Private`）⇒ 影响面是
+**每个没写 `public:` 的 class 成员**。三层同时缺：**采集**（`StaticDataMember` / `FunctionDecl`
+都没有 access 字段，`parseMethodDecl` 的形参名还被注释成 `AccessModifier /*access*/`）+
+**判据**（全仓 `AccessModifier` 只写不读）+ **使用点**（查到就用）。
+② **判据单点** `checkMemberAccess(declClass, declAccess, member, loc)`：public / 同类 /
+嵌套类前缀（C++11 [class.access.nest]/1）/ protected + 派生 四条放行，其余报 clang 原文案；
+报错只点**裸名**（`A::sm` ⇒ `'sm'`），限定者由 "member of 'A'" 表达。
+③ **使用点八处**：`inferMember` 五（type-access 静态 / 限定名 / 裸字段 / 对象取 static / 成员方法）
++ `inferCall` 二（重载冠军 / `m_functionMap` 扁平键）+ `inferVar` 一（类外限定名）。
+★ **后两处是实测抓出来的**：补完前六处后 `A::s` 与 `A::sm()` **仍然放行** ——
+静态成员在全局符号表里是**扁平键**（`A::s`），名字解析根本不经过类作用域。
+④ **static 的 access 从声明表查**：`findStaticDataMember`（沿基类链查
+`ClassDecl::staticDataMembers`），`Symbol` **故意不加** access ——
+**符号表管存在，声明表管可见性**；定义登记不看 access（clang 同款：成员挂进 DeclContext 不判）。
+⑤ **模板克隆随声明带 access**（`cloneMethod` + 两处 static 克隆），否则 `Box<int>` 的成员全退回 public。
+⑥ **clang 对照**：`SemaAccess::CheckAccess`（clang/lib/Sema/SemaAccess.cpp）由**使用点**调用；
+`BuildMemberReferenceExpr` / `LookupQualifiedName` 决议之后才判。
+测试 tests/unit/test_access_control.cpp（`AccessControl.*` **10 例**，含"定义登记不看 access"与
+"模板实例仍拦"两例）+ 集成正例 40（7 检查点，与 clang 对拍 rc=0）+ 负例 41/42/43/44（rc=1，文案逐字同 clang）；
+突变验证 **9/9** 实跑变红（`tools/verify-access-control-mutations.sh`，单测侧与集成侧**两侧全红**）。
+全量 ctest 453 → **467**；集成 174 → **179** 份（新增 5 份，其余 **逐字节零漂移**）；build 0 警告。
+★ **m9 的集成侧一度漏网**：前三个负例都不碰模板实例 ⇒「克隆不带 access」只在单测侧变红。
+补负例 `test_basics_44_access_control_template_error.cpp`（`Box<int> b; b.priv()`，rc=1，双 clang 对拍）
+后才两侧全红 —— **每一处判据都要问一句「集成侧有能观测到它的程序吗」**。
+文档 docs/learn/64 + BUGS.md B67 + ROADMAP §0.1 批 0-13 ✅（连带登记 **B68** + 批 0-14）+ README 计数器。
+★ **边界**：friend 未支持／`private`/`protected` **继承** parser 仍拒收／protected 的
+"必须经派生类对象"未做（[class.protected]/1 后半句）／构造析构的访问未检查／
+类内**裸名**访问走 `inferVar` 名字查找，不拦"派生类裸名取基类 private"。
+★ **顺带撞出**：**B68** —— `struct B{int p; B(){p=5;} int getp(){return p;}}; struct D:B{}; D d; d.getp()`
+⇒ clang 5 / minicc **0**（合成 `D::D()` 只建子对象、**不调 `B::B()`**，静默算错）。
+撞见过程：本批集成用例最初用「基类 protected **字段**」当载体 ⇒ minicc 跑 0、clang 跑 5。
+★ 写测试能撞出无关的静默缺陷，这是最近三批里第二次（B66 也是这么撞出来的）。
 
 ✅ **六个特殊成员补齐：默认生成拷贝/移动构造与拷贝/移动赋值（BUGS.md B66，docs/learn/63）** ——
 ★ 起点是用户问的那句「**是不是没有默认构造/拷贝构造/拷贝赋值/移动构造/移动赋值/析构这个规则**」
@@ -147,154 +238,7 @@ check-doc-standard.sh 六判据全绿 + check-comment-style.sh 全绿。
 按引用返回仍未做（与 B50 同根因）。
 
 
-✅ **成员模板的形参表收口到自由模板那一份（BUGS.md B56，docs/learn/58）** ——
-★ 起点是用户那句「**这些位置的解析模板是不是应该跟外面一样，实现一种复用，而不是全都新做**」
-—— 评估后确认：**该复用，而且已经漂移出可见偏差**（不是洁癖问题）。
-① **病灶**：类成员循环里的成员模板分支**另写了一份**形参表（简化版），
-与自由路径那份（`parseTemplateDecl` 内联）**各写一遍** ⇒ 两条路径随批次演进而漂移：
-成员侧缺【无名形参 / 模板模板形参 / 默认实参 / 默认实参约束 / **`frame.count` 同步**】。
-★ 两条路径不是同时写的，而是**时间差**：成员侧是批 21（learn/34）的一次性快照，
-自由侧此后逐批加料 ⇒ 能力差越拉越大。
-② **最要命的一条**：`frame.count` 没同步 ⇒ `lookupTemplateParam` 在成员模板的帧里
-**一个形参都取不到** ⇒ 方法体里的裸 `T` 建成 **Class 节点**而非 **TemplateParam 节点**。
-★ 实测（同一段函数体里）：成员模板**自己**的 `U` 认不出（`base = U (class/tparam)`），
-而**外层**类模板的 `T` 认得出（`base = T (template param, scope hit)`）——
-因为外层那帧的 `count` 是同步的（自由路径同步了）。
-⇒ 不是"成员模板不支持什么"，而是"**成员模板自己的形参作用域根本没生效**"。
-③ **后果**：依赖限定名 `typename T::type`（[temp.res]/5）走不进依赖名分支
-⇒ 报 `unknown type name 'T::type'`（**合法程序被拒**，clang rc=5）。
-★ 而正确性此前是靠**按名兜底**偶然成立的：`substituteType` 的 Case 6
-（按名字撞替换表）⇒ 自由模板靠作用域认形参、成员模板靠按名撞表，
-**两条不同的依据走到同一个结果** ⇒ 一旦某形态只对一条路成立就分叉成 bug。
-④ **修法（判据单点）**：抽 `Parser::parseTemplateParameterList`
-（`src/parse/parser.cpp:1243`）为**唯一实现**，自由路径与成员路径都调它。
-★ 形参作用域的"建帧 + 开作用域"**留在调用方**（必须活到模板体解析结束）。
-★ **为什么不做"给 `parseTemplateDecl` 加 `isMember` 开关"**：那会把两套**模板体分派**
-与两套**名字登记规则**塞进一个函数；判据单点说的是"同一个问题的答案只能有一处"，
-不是"函数越少越好"——**形参表是同一个问题**（该合），**模板体形态是两个问题**（不该合）。
-⑤ **★ 自踩的坑（评估阶段误判，突变验证时推翻）**：我判过一条"成员模板的名字在类作用域里
-丢了值位"（以为 `parseFunctionDecl` 登记方法名时模板形参作用域还开着 ⇒ 值位被 closeScope 丢掉）
-⇒ 实测把 `declareName` 的值位去掉，**日志一个字节都没变**。
-真因：`openScope` 登记的名字落在 `m_stack[nameScopeIndex()]`（**最近的外层非模板形参作用域**
-= 类作用域，模板形参作用域被跳过）⇒ 值位一直都在。
-★ 教训：**"名字在哪一层登记"要看登记的 API** ——
-`declare`（最内层）与 `openScope`（最近的外层非模板形参作用域）是两套落点规则。
-⑥ **边界不放大**：推导侧两处缺口（模板模板实参 `C<T>` 推不出 + 未推导形参不用默认实参顶上）
-**自由路径同款**（实测自由路径同样报错）⇒ **登记 B57 为 open**，本批只收口解析侧。
-测试 tests/tmpl/test_tmpl_78_member_template_params.cpp（rc=22，与 clang 对拍）
-+ 单测 tests/unit/test_member_template_params.cpp（`MemberTemplateParams.*` 6 例：
-断言**性质** —— 形参节点种类 / 依赖限定名的限定者形态 / 四项能力 / 约束检查）；
-突变验证 **5/5** 实跑变红（脚本 `tools/verify-member-template-mutations.sh`；
-M5 = 整体退回旧实现 ⇒ 5 例全红；★ 每条突变在集成侧同样被抓）。
-全量 ctest 413 → **421**；集成新增 1 份、**有意漂移 4 份**（成员模板相关：
-成员侧现在也打形参表那套日志 + 形态从 Class 节点变 TemplateParam 节点 +
-`[subst]` 从 Case 6 切到 Case 1；★ **rc、运行输出、汇编三者逐字节不变**），
-另 **165 份零漂移**；build 0 警告；check-doc-standard.sh 六判据全绿。
-文档 docs/learn/58（新）+ BUGS.md B56（已修）/ B57（open）+ ROADMAP §0.1 批 0-4 标 ✅。
-★ 副作用（下一批用得上）：主线 K 的 **K-4**（模板模板形参）现在**只需改自由侧那一处**，
-成员侧自动跟随。
-
-✅ **ROADMAP 重排 + 文档线收敛规则已完成（docs/ROADMAP.md §0 + docs/learn/55）** ——
-**本批零代码改动**（唯一的"代码"是判据⑦与突变验证脚本）⇒ ctest/logdiff 保持全绿零漂移，
-**这是应有结果而不是"没做事"**。
-★ **病灶**：ROADMAP 原来按**批次先后**排列，第一屏全是 ✅ 的已完成主线，
-真正待做的散落在中段，末尾"⏭ 后续计划"那句还已过期（主线 C/D/E 早已做完大半）。
-⇒ **改法**：三段式「**§0 当前优先级（执行序）→ §1 下一条主线 → §2 既有主线存档**」，
-历史内容**一段不删**（判据⑤ 资产逼着改法落在"挪位置 + 加索引"上）。
-§0 含：§0.1 **批 0 缺陷与边界收口**（2 项：按值返回+拷贝省略 = ★静默算错；
-实例化步骤 5.8 克隆嵌套类）/ §0.2 **主线 L 对象模型与布局**（★ 2026-11-20 新增）/
-§0.3 **主线 M STL 还原与自举**（★ 2026-11-20 第二次定向）/ §0.4 **主线 K 模板线六项** /
-§0.5 **降级区**（语法面 17 条，不占主线位）/
-§0.6 **暂不开新战线**（主线 F 深水区 / auto 推导 / 并行编译 等 5 条）。
-★ **排序判据写死成一条序**：`静默算错 > 静默不匹配 > 响亮拒收但文案不对 > 缺特性`
-—— 与 BUGS.md 的 severity 口径一致；**"静默"排最前**是因为静默缺陷没有症状，
-不会被任何测试/日志/用户报告抓到。
-★ **主线 K 六项的现状全部用 clang++-18 重新探针**（不照抄旧文档）：
-K-1 别名模板偏特化 —— ★ **标准下非法**（clang: "partial specialization of alias templates
-is not permitted"）⇒ 目标是"**拒得更准**"而不是"补特性"，方向已在 §0.4 单列一行写死；
-K-2 偏特化模式的值位（★ **常量值位早就支持**了，旧文档已过期；真正缺的是**待推导名形态**
-`Box<int,N>` ⇒ 静默退回主模板 = 静默选错）；K-3 `template<auto V>` 偏特化（同款静默选错）；
-K-4 模板模板形参的形参包/默认实参/嵌套（三种 clang 全接受、minicc 全拒）；
-K-5 类外定义特化成员；K-6 函数模板显式 NTTP 实参（已响亮拒收但文案自造）。
-★ **文档线收敛规则**：`docs/specs/` 与 `docs/designs/` **仅在接口/契约变更时才写**
-—— 判据进 `docs/constraints/06-文档骨架规范.md` **§2.0**（新增整节 + 表），
-并回写 `docs/constraints/00-全局约束.md` 红线 8 与本文件的交付三件套；
-纯特性实现 / 纯 bug 修复 / 纯重构 ⇒ **只出 `docs/learn/NN`**（学习产物）。
-★ **规则落成机器断言**：`check-doc-standard.sh` **判据⑦ 契约变更点**
-（每份 spec/design 必须声明一行「契约变更点」，写不出来 ⇒ 这份文档不该存在；
-★ **没有豁免通道**，否则规则等于给"随手补两份文档"发通行证）；
-13 份存量 spec/design 全部补上该行（其中 `parser-stage-name-recognition` 注明
-"该契约已于 Stage 3 批 2+3 整类撤销"——**历史文档不必装作契约还在**）；
-突变验证新增 4 项（spec/design 各两条：引入违规红 / 放松判据绿）⇒ **30/30**。
-★ **判据只挡"没声明"，不挡"声明错了"**（与判据⑥ 同理：它挡路径漂移，挡不住语义漂移）。
-守卫脚本 7 条判据全绿 + check-comment-style 全绿 + ctest **396/396** + logdiff 零漂移。
-文档 docs/learn/55（新）+ docs/constraints/06 §2.0 + docs/ROADMAP.md §0/§1。
-
-✅ **类模板里的嵌套类已完成（实例化步骤 5.8，BUGS.md B47，docs/learn/56）** ——
-★ 起点是 ROADMAP §0.1 批 0-2（learn/53 批 4 留的边界）：`template<class T> struct Box{
-struct Inner{T v;}; }; Box<int>::Inner i;` ⇒ clang rc=0 / minicc rc=1
-`no type named 'Inner' in 'Box_int'`（**合法程序被拒**）。
-★ **根因**：实例化只搬"顶层四样"（字段/方法/别名/static），**没搬嵌套类** ——
-而嵌套类按 [class.nest]/1 也是外层类的成员，按 [temp.inst]/5 该随实例化一起克隆。
-★ 与 learn/26（命名空间递归漏方法）同款：**DeclContext 树本身就是递归的，扁平遍历必然漏**。
-★ **对照 clang 根本没有"克隆嵌套类"这个专门步骤** —— 它只有一个成员循环
-（`Sema::InstantiateClass` 的 `for (auto *Member : Pattern->decls())` → `Instantiator.Visit`），
-遇 `CXXRecordDecl` 就递归进 `VisitCXXRecordDecl` ⇒ "嵌套类跟着实例化"是成员循环的**自然结果**。
-**修法三处**（缺一不可）：① 实例化新增步骤 5.8（`cloneNestedClass`：字段/方法/static/
-别名/成员模板随形参替换，嵌套类递归克隆，产物挂进实例类 `nestedClasses`）；
-② **登记名不在克隆处拼** —— 克隆只交裸名，前缀化（`Box_int::Inner`）仍由 `processClassDecl`
-统一做（learn/49 的"作用域即身份"；★ 理由与 B45 同源：**"两处共用一个函数"只治了
-"写错"，治不了"算两次"** ⇒ 治本只有"只算一次，别处只引用"）；
-③ **连带修 Pass 2/3 的扁平遍历** ⇒ 改递归原语 `forEachClassMethod`
-（否则嵌套类的方法不在外层 `methods` 表里 ⇒ 不注册、不分析 ⇒ 链接期 undefined reference）。
-★ 两条可复用判据：**"成员表"是递归结构，遍历它就必须递归**；**"只算一次，别处只引用"**。
-★ 边界不放大：蓝图里没有的成员名仍响亮拒收（`Box<int>::Missing` ⇒ rc=1，
-文案差在拼写：minicc 报实例名 `Box_int`、clang 报模板 id `Box<int>` —— 查的是实例的成员表）。
-测试 tests/lang/test_basics_35..36（正例 rc=0 与 clang 对拍 + 负例 rc=1）
-+ 单测 tests/unit/test_nested_class_in_template.cpp（`NestedClassInTemplate.*` 6 例，
-断言**性质**而非拼写：被克隆/字段替换/两实例互不干扰/方法注册/嵌套套嵌套/边界不放大）。
-全量 ctest 396 → **403**；**167 份集成日志逐字节零漂移**；build 0 警告。
-文档 docs/learn/56（新）+ BUGS.md B47 + ROADMAP §0.1 批 0-2 标 ✅。
-
-✅ **按值返回 + 拷贝省略已完成（BUGS.md B48/B49，docs/learn/57）** ——
-★ 起点是 ROADMAP §0.1 批 0-1（主线 A 的延伸缺口）：`struct S{int v;};
-S f(){S s; s.v=7; return s;} int main(){S x=f(); return x.v;}`
-⇒ clang rc=**7** / minicc rc=**0**（**初始化式被丢弃**，对象退化成默认构造 ⇒ ★ 静默算错）。
-★ 根因：`visit(VarDeclStmt)` 的平凡拷贝分支只接 `Var`/`Member` 两种**左值**形态
-（源码注释里写着"函数返回同类对象不涉及"），调用表达式落进"无初始化的类声明"。
-★ 修法走 **sret 约定**（Itanium ABI §3.2.3）：
-**定义点** spill 隐藏缓冲指针到 `-8(%rbp)`、`return` 路径把源对象**逐字节拷进缓冲**
-（`rep movsb`）并按约定返回缓冲地址；**调用点**把缓冲地址装进 `%rdi`、**显式实参右移**到
-`%rsi` 起（成员调用 `this` 让到 `%rsi`、实参从 `%rdx` 起；虚调用同款）；
-**拷贝省略**（[dcl.init]/17.6.1 + [class.copy.elision]/8）⇒ 缓冲**就是变量自己的槽**，
-`S x = f();` 一步落位、无中间临时。
-★ **判据单点**（B10→B20→B22→B45 同一个坑的**第五次**现形）：
-"返回类型是不是类" 由 `Type::isClass()` 在**同一个 Type 对象**上判三次
-（Sema 标 `initIsSretCall` / codegen 调用点 / codegen 定义点）⇒ 不会"两处算两次"。
-★ **两个自踩的坑**（都写进 learn/57）：① **`%rbp` 偏移恒为负** ⇒
-"槽 >= 0"这个 sentinel 判据**恒为假** ⇒ 拷贝省略的缓冲落到了临时槽、
-变量值静默为 0 ⇒ 改用 `kNoSretTarget = INT_MIN` 显式哨兵；
-② `std::format("movq ({}), %rax", reg)` 少一个 `%` ⇒ 汇编吐 `movq (rdi), %rax`
-⇒ 链接期 `undefined reference to 'rdi'`。
-★ **顺带修一个与本批无关的老坑（B48）**：成员赋值 `s.v = s.v + 4;` 把对象地址
-留在 `%rcx` 越过右值求值 ⇒ 右值求值踩掉 `%rcx` ⇒ **写到地址 4** ⇒ SIGSEGV
-（clang 给 7）⇒ 加 `pushq %rcx`/`popq %rcx` 保护（**无条件保护**，
-常量右值也保护 —— 单测第三例钉住这点）。
-★ 边界**不放大**：引用返回不是 sret（单测 T6 钉住）；全局类对象仍是坏的
-（8 字节存储 + 地址约定未套用 ⇒ `g.v = 11` 直接 SIGSEGV）⇒ **登记 B50 为 open**，
-下一批收口（两个根因要一起改：存储尺寸 + 全局取地址）。
-测试 tests/lang/test_basics_37_return_class_by_value.cpp（9 检查点，与 clang 对拍 rc=0）
-+ 单测 tests/unit/test_sret_return.cpp（`SretReturn.*` 7 例：隐藏指针 spill /
-逐字节拷贝 / 调用点 rdi 装缓冲 / 拷贝省略=变量槽 / 实参右移 / 成员 this 让位 /
-引用返回**不是** sret）+ 单测 tests/unit/test_member_assign_clobber.cpp
-（`MemberAssignClobber.*` 3 例）；
-突变验证 6/6 实跑变红（tools/verify-sret-mutations.sh）。
-全量 ctest 403 → **413**；集成新增 1 份、**有意漂移 43 份**（B48 的 push/pop 两行 +
-连带的 `.text` 尺寸/`main @` 地址位移；★ **rc 与运行输出逐字节不变** —— 漂移全是汇编行，
-语义日志一行未动，已重刷基线）；build 0 警告。
-文档 docs/learn/57（新）+ BUGS.md B48/B49（+ B50 登记 open）+ ROADMAP §0.1 批 0-1 标 ✅。
-
-### 历史批次索引（53 批 → 产物指针）
+### 历史批次索引（58 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -353,6 +297,9 @@ S f(){S s; s.v=7; return s;} int main(){S x=f(); return x.v;}`
 | 53 | 引用的别名语义（BUGS.md B6，docs/learn/59） | learn/59 ｜ B6/B58 ｜ tests×2 |
 | 54 | 嵌套类的构造/析构身份 + 初始化列表构造目标（BUGS.md B60，docs/learn/62） | learn/62 ｜ B60/B61 ｜ tests×2 |
 | 55 | 六个特殊成员补齐（拷贝/移动构造 + 拷贝/移动赋值，BUGS.md B66，docs/learn/63） | learn/63 ｜ B66 ｜ tests×2 |
+| 56 | 访问控制（private/protected 的唯一判据落在使用点，BUGS.md B67，docs/learn/64） | learn/64 ｜ B67/B68 ｜ tests×4 |
+| 57 | 构造函数身份收口（kind 唯一判据，判据搬到 parser，BUGS.md B69，docs/learn/65） | learn/65 ｜ B69 ｜ tests×2 |
+| 58 | 成员名字的作用域边界（键空间 + 两个入口一段判决 + this-> 改写，BUGS.md B70/B71/B72，docs/learn/66） | learn/66 ｜ B70/B71/B72 ｜ tests×4 |
 
 ### 交接状态
 
