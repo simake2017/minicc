@@ -4566,3 +4566,90 @@ struct D : B { int use() { return pf(4); } };   // 派生类裸调用基类方�
 **验证**：单测 `MemberNameScope.BareCallIsRewrittenToThisMemberCallee`（断言 **AST 形态**，
 比断言汇编文本稳）+ 派生类一例；集成正例 48（rc=23）。
 ★ 突变 m3（删掉改写）的集成侧证据是**运行** rc 从 23 变 10 —— 编译 rc 照样是 0。
+
+---
+
+## B73. 限定名的两种口径：源码拼写 ≠ 登记名（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`registeredClassName` / `inferVar` / `inferMember` / `inferCall`）, docs/learn/67
+
+```cpp
+struct A { struct B { struct C {
+    int w; C() { w = 5; }
+    int getOwn()  { return C::w; }        // 可见名 = 类自身
+    int getViaB() { return B::C::w; }     // 经外层类的嵌套表
+    int getFull() { return A::B::C::w; }
+} ; }; };
+int main() { A::B::C c; return c.getOwn() + c.getViaB() + c.getFull(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=15 |
+| minicc（修前） | rc=**1**，`Undefined variable 'C::w'` / `'B::C::w'`（只有 `A::B::C::w` 能撞符号表扁平键） |
+
+```cpp
+struct A { static int sm(int x) { return x; } static int sm() { return 2; }
+           int g() { return A::sm(5); } };
+struct B2 { int f() { return 10; } };
+struct D2 : B2 { int f() { return 20; } int use() { return B2::f(); } };
+struct P { int f() { return 7; } };
+int main() { A a; return a.g(); }            // 修前 2（clang 5）
+// int main() { D2 d; return d.use(); }      // 修前静默降级成 D2::f（clang 10 → 20）
+// int main() { return P::f(); }             // 修前编译通过、运行 7（clang 拒收）
+```
+
+**根因（三层）**：
+
+1. **限定者是源码拼写，内核吃登记名**。`inferVar` / `inferMember` 直接拿 `qualifier`
+   去比 `m_classDecls` 的键、去比字段的 `sourceClass` ⇒ 嵌套类处两者的差（`B::C` vs
+   `A::B::C`）让判据恒假。同类拼写只有 `inferCall` 换算过 —— **同一判据两份实现，只有一份对**。
+2. **`lookupVisibleType` 只回答单段名**（"`C` 在这里可见吗"），多段限定名必须逐段解析
+   （[basic.lookup.qual]/1）；嵌套表存的是**直接**嵌套类，`B::C` 里的 `C` 不在 `A` 的嵌套表里。
+3. **限定调用从来没走过类方法表**。名字表的键是 `类::方法名`（`A::sm`），同名不同元数的
+   重载在这个键上互相覆盖 ⇒ 按元数选不中，静默错选最后一个注册的那个。
+
+**修法**：
+
+- 新增 `registeredClassName(qualifier)`（逐段解析，`lookupVisibleType` 找首段 +
+  `nestedClasses` 找后续段），找不到**原样返回**交调用方走兜底路径；
+- 三个使用点（`inferVar` 类内限定 / `inferVar` 类外访问检查 / `inferMember` 对象限定）
+  改传换算后的登记名；**诊断文案仍用源码拼写**；
+- `inferCall` 的限定调用分解成"起点类（登记名）+ 裸成员名"，新增第三个成员入口；
+  非静态 + 无对象 ⇒ 拒收 `call to non-static member function without an object argument`
+  （类内/限定基类则有隐式 this，改写为 `this->f()`）。
+
+**验证**：单测 `QualifiedNameCanon.*` **8 例** + 集成正例 49（rc=44，双对拍 clang）
++ 负例 50（非静态无对象，位置 24:15 逐列一致）/ 51（嵌套类限定访问 private）。
+突变验证 **4/4** 两侧全红（`tools/verify-qualified-name-canon-mutations.sh`）。
+ctest 478 → **487**；集成 183 → **186** 份（新增 3 份），既有 183 份**逐字节零漂移**。
+
+---
+
+## B74. 自由函数重载的符号定名冲突：`symbol 'f' is already defined`（open）
+
+- severity: medium ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`registerFunction` 的 `fullName` 键）, `src/codegen/codegen.cpp`（符号发射）
+
+```cpp
+int f(int x) { return x + 1; }
+int f()      { return 2; }
+int main() { return f(5) + f(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=8 |
+| minicc | 汇编期失败：`Error: symbol 'f' is already defined`（rc=1） |
+
+**根因**：自由函数的符号名取 **裸名**（`f`），不带形参信息 ⇒ 重载在汇编层面撞名。
+对照 Itanium ABI：**非模板自由函数也必须做形参 mangling**（`_Z1fi` / `_Z1fv`），
+只是本仓一直用"GCC 风格 mangling"的简化版（成员方法带参数个数后缀，自由函数没有）。
+
+**为什么不在 B73 里顺手修**：这是**符号怎么定名**的问题，不是**名字怎么查**的问题。
+两件事混在一起改，突变验证就无法分辨是哪一条判据在承重（本项目红线 ⑦）。
+且改符号名会牵动 CodeGen / 自研链接器 / 全部既有基线，值得单独一批。
+
+**影响面**：任何自由函数重载（含模板推导出的实参重载）都会踩。成员重载不受影响
+（方法名带参数个数后缀）。

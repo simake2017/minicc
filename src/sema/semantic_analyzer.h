@@ -468,6 +468,17 @@ private:
         bool isSelfClass = false;    // 命中的是【类自身的名字】（[basic.scope.class]/2.1）
     };
     VisibleType lookupVisibleType(const std::string& name);
+    // ── 限定名口径换算：源码拼写 → 登记名（类声明表的键）──
+    // 定位：源码里能写的限定名是【可见名】（`C`、`B::C`），本仓类声明表 / 方法表 /
+    //   符号表用的键是【登记名】（`A::B::C`）——两者只在嵌套类处不等。
+    // 源码锚点：ast/type.h:unqualifiedName 是这个换算的【反方向】（登记名 → 裸名，
+    //   learn/62）；本例与它互逆，就是 [basic.lookup.qual]/1 的"限定者先当类型名解析"。
+    // 动机：内核（m_classDecls / resolveQualifiedField / findStaticDataMember）统一吃
+    //   登记名 —— 这个口径是对的，别动内核；缺的只是调用方那一次翻译。四个使用点
+    //   （inferVar / inferMember / inferCall 的限定分支）共用本函数，避免各写一遍漂移。
+    // demo：registeredClassName("C") 在 A::B::C 类内 ⇒ "A::B::C"；
+    //   ("B::C") ⇒ "A::B::C"；(具体类名) ⇒ 原样；(不可见) ⇒ 原样（交调用方走兜底路）。
+    std::string registeredClassName(const std::string& qualifier);
     // 这个名字声明过吗（任意 kind：变量/函数/类型）——裸名声明裁决的第二问。
     bool isNameDeclared(const std::string& name);
     // 这个名字是【可见的模板名】吗（类模板 / 别名模板蓝图）——

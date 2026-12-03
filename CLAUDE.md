@@ -41,6 +41,44 @@
 
 ### 最近批次（完整记录）
 
+✅ **限定名的两种口径已完成（BUGS.md B73，docs/learn/67）** ——
+★ 起点是用户核对 `registerFunction` 时连问三句：`semantic_analyzer.cpp:2641` 的
+`m_functionMap[fullName]` **覆盖语义**（同名不同元数的重载只剩最后一个）、`:3838` 的
+`m_currentClassName` 与 `qualifier` 是不是全限定名、以及「**这两个地方是应该改成
+全限定还是不需要？**」—— 第三问把范围从"一处"扩成"整条链"，于是有了全仓
+**10 个限定者使用点**的盘点。
+① **盘点结论**：内核（`m_classDecls` / `m_classTypes` / `resolveQualifiedField` /
+`findStaticDataMember` / `findMethodInHierarchy`）**统一吃登记名 —— 这个口径是对的**；
+缺的是"源拼写 → 登记名"那一次翻译。而且只有 `inferCall` 换算过（**同一判据两份实现，
+只有一份对**），`inferVar` 两处 + `inferMember` 一处全是裸用。
+② **两条新坑（修的途中撞出）**：
+**(a)** `lookupVisibleType` 只答**单段名**（"`C` 在这里可见吗"），而 `B::C` 要按
+[basic.lookup.qual]/1 **逐段**解析，且嵌套表存的是**直接**嵌套类（`B::C` 的 `C`
+不在 `A` 的嵌套表里）⇒ `registeredClassName` 写成 while 循环：首段走
+`lookupVisibleType`、后续段走 `nestedClasses`；
+**(b)** **限定调用从来没走过类方法表** —— 名字表的键是 `类::方法名`（`A::sm`），
+同名不同元数的重载在这个键上**互相覆盖** ⇒ `A::sm(5)` 静默选中 `sm()`（clang 5 / minicc 2）。
+修法是把限定名**分解**成"起点类（登记名）+ 裸成员名"，再接进成员判决的**第三个入口**。
+③ **一处新判据**：非静态 + 类外 + 无对象 ⇒ 拒收
+`call to non-static member function without an object argument`（clang 同文案同列号：
+诊断锚点补到限定名**末段**）；类内/限定基类则补隐式 this（改写成 `this->f()`）。
+★ 修前这条**编译通过、运行得 7**（把实参当 this）—— 与 B70 同族。
+测试 tests/unit/test_qualified_name_canon.cpp（`QualifiedNameCanon.*` **8 例**，
+④ 断言 **AST 形态**、⑦ 断言"起点类来自限定者"）+ 集成正例 49（rc=**44**，
+双对拍 clang）+ 负例 50（位置 24:15 逐列一致）/ 51（嵌套类限定访问 private）；
+突变验证 **4/4** 两侧全红（`tools/verify-qualified-name-canon-mutations.sh`）。
+★ **两个测试盲区**：**(a)** m2 在**类内不可观测** —— 限定者恰为当前类时，限定入口与
+裸调用入口结果相同，必须用「**限定基类**」（⑦）或「**类外**」（⑧）的形态才看得见；
+**(b)** **负例头注释里的期望文案会被预处理器打进日志**（`[pp] [src-line] <SRC>…</SRC>`）
+⇒ 突变脚本的 grep 必须只看 `^[ERROR]` 行（m4 第一次就是这么漏网的）。
+全量 ctest 478 → **487**；集成 183 → **186** 份（新增 3 份，其余**逐字节零漂移**）；build 0 警告。
+文档 docs/learn/67 + BUGS.md B73（连带登记 **B74**：自由函数重载的符号定名冲突
+`symbol 'f' is already defined` —— 那是"符号怎么定名"，不是"名字怎么查"，另立一批）
++ ROADMAP §0.1 批 0-17 ✅ + README 计数器。
+★ **边界**：类外静态成员的**类外定义**（`int Q::count = 0;`）限定者要从全局查、规则不同
+（B60/B62 族，未改）／模板蓝图表 `m_classTemplates` 的键口径未纳入／访问诊断列号锚在
+成员访问表达式（clang 锚成员名，差 7 列）／`using Base::f;` 仍不支持。
+
 ✅ **成员名字的作用域边界已完成（BUGS.md B70/B71/B72，docs/learn/66）** ——
 ★ 起点是用户核对 `registerFunction` 时连问两句：「**一个类有多个同名方法怎么办，
 或者其他的类有重名方法**」→ 我盘了 `m_functionMap` 的键空间；紧接着用户指着
@@ -201,44 +239,9 @@ ctest 436 → **444**；集成 **106 份有意漂移**（合成 ctor/dtor 名字
 ★ **边界**：`p->v`（指针取**字段**）仍是既有缺口（B50 同族；本批集成用例改用成员方法读值）／
 `m_classLocals` 平表（**B61**）／嵌套类作基类（B43 遗留）／委托构造与 NSDMI 未支持。
 
-✅ **引用的别名语义已完成（BUGS.md B6，docs/learn/59）** ——
-★ 起点是 BUGS.md 里一条**积压已久的高危缺陷**：引用变量/引用形参**没有别名语义**
-⇒ 写回不到被绑定对象 ⇒ ★ **静默算错**（两个方向都中招）。
-① **病灶**：`int& r = a;` 在 Sema 侧类型是对的，但 CodeGen 把 `r` 当**独立栈槽** ——
-初始化时拷的是 `a` 的**值**，`r = 30` 写回 `r` 自己的槽 ⇒ `a` 全程不受影响
-（clang rc=30 / minicc rc=5）。**引用形参同款**：调用点 `emitExpr(arg)` 传的也是值
-⇒ 被调方的写回到不了调用方（clang rc=6 / minicc rc=5）。
-★ **★ 台账原文写着"函数形参……走调用方传地址，天生正确"—— 这句话是错的**，
-本批是**实测推翻**的（教训：「文档里写着这条路是对的」不等于它真的对）。
-② **判据单点**：`isAliasBinding(type, operandHasAddress)` ——
-【有没有被绑定对象的地址】。局部侧传"初始化式可寻址吗"的实情；形参侧恒传 `false`
-（实参**可能是右值**，右值没有地址）⇒ 只有**可写左值引用**能保证实参必是左值
-⇒ 走别名通道；其余（const T& / T&&）按值传并如实登记为边界 **B58**。
-★ 调用点与被调点读**同一个 Type 对象**（新增 `m_funcBySymbol`：mangledName → FunctionDecl，
-与 learn/54 的"vtable 槽挂声明句柄"同款思路）⇒ 不会"一边传地址、一边当值用"。
-③ **别名表从平表改成作用域链**（`m_refScopes`，层 0 = 函数作用域，随块 push/pop）——
-第一版实做时用了平表，自测用例**当场 SIGSEGV**：同名变量在不同块里各有一种形态
-（块① `int& s` / 块② `S s`）时，块①的别名盖住了块②的类对象 ⇒ `s.v = 1` 写到别的地址。
-★ 这是 learn/53「**作用域不是一张表，是一条链**」的**第二次现形**。
-④ **读/写**：引用变量的槽放**地址**；读走间接加载（`movq 槽,%rcx; movq (%rcx),%rax`）、
-写走间接存储；类对象的引用有专门分支（类值即地址，不解引用）。
-⑤ **clang 对照**：`CGExpr.cpp:3502 EmitLoadOfReferenceLValue` /
-`CGExpr.cpp:3620 EmitDeclRefLValue`（引用声明**从不**分配 alloca）/
-`CGExpr.cpp:700 EmitReferenceBindingToExpr` / `CGCall.cpp:5235 EmitCallArg`。
-测试 tests/unit/test_ref_alias.cpp（`RefAlias.*` 7 例，断言**性质**：
-槽里放的是地址 / 读走间接加载 / 写走间接存储 / 形参两侧同口径 / const 形参按值传（边界钉住）/
-三种绑定对象 / 作用域链遮蔽）+ 集成 tests/lang/test_basics_38_ref_alias.cpp（15 检查点，与 clang 对拍 rc=0）；
-突变验证 **6/6** 实跑变红（脚本 `tools/verify-ref-alias-mutations.sh`）。
-全量 ctest 421 → **428**；集成新增 1 份、**有意漂移 8 份**（★ **rc 与运行输出逐字节不变** ——
-漂移全是汇编文本 + 段布局/符号地址；语义日志一行未动，已重刷基线）；build 0 警告；
-check-doc-standard.sh 六判据全绿 + check-comment-style.sh 全绿。
-文档 docs/learn/59（新）+ BUGS.md B6（status → fixed，连带登记 **B58**）
-+ ROADMAP §0.1 批 0-5 标 ✅ + README 计数器（428 / 170 / learn 01..59）。
-★ **边界**：const / 右值引用形参按值传（B58，实参可能是右值 ⇒ 要按地址传得在调用方物化临时量）／
-按引用返回仍未做（与 B50 同根因）。
 
 
-### 历史批次索引（58 批 → 产物指针）
+### 历史批次索引（59 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -300,6 +303,7 @@ check-doc-standard.sh 六判据全绿 + check-comment-style.sh 全绿。
 | 56 | 访问控制（private/protected 的唯一判据落在使用点，BUGS.md B67，docs/learn/64） | learn/64 ｜ B67/B68 ｜ tests×4 |
 | 57 | 构造函数身份收口（kind 唯一判据，判据搬到 parser，BUGS.md B69，docs/learn/65） | learn/65 ｜ B69 ｜ tests×2 |
 | 58 | 成员名字的作用域边界（键空间 + 两个入口一段判决 + this-> 改写，BUGS.md B70/B71/B72，docs/learn/66） | learn/66 ｜ B70/B71/B72 ｜ tests×4 |
+| 59 | 限定名的两种口径（换算单点 registeredClassName + 限定调用接方法表，BUGS.md B73，docs/learn/67） | learn/67 ｜ B73/B74 ｜ tests×5 |
 
 ### 交接状态
 
@@ -311,7 +315,9 @@ check-doc-standard.sh 六判据全绿 + check-comment-style.sh 全绿。
 + **B58**（const / 右值引用形参按值传，实参可能是右值）
 + **B60/B61/B62/B63/B64**（2026-11-12 登记：类外定义限定者判据整条链 / 类模板静态成员类外定义 /
 类体 static 成员解析日志空名 / Sema `stack@` 与 CodeGen 槽位不同源 / `const T&` 的两种表示
-—— 见 ROADMAP §0.1 批 0-6~0-10；★ B59 已被同日的「模板限定表达式丢失多级链」占用，故顺延）→
+—— 见 ROADMAP §0.1 批 0-6~0-10；★ B59 已被同日的「模板限定表达式丢失多级链」占用，故顺延）
++ **B74**（自由函数重载的符号定名冲突 `symbol 'f' is already defined` —— 符号怎么定名，
+不是名字怎么查；改 Itanium 式形参 mangling，会牵动 CodeGen/链接器/全部基线）→
 **§0.2 主线 L 对象模型与布局**（★ 2026-11-20 用户定向："不只是模板，是 C++ 原理 + 布局原理"；
 L1 对齐与 `sizeof`/`alignof` → L2 EBO + [class.prop] + 拷贝/移动语义 → L3 虚继承 →
 L4 对象生命周期 → L5 可选 位域/union）→

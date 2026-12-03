@@ -758,6 +758,51 @@ SemanticAnalyzer::lookupVisibleType(const std::string& name) {
     return hit;   // level=0 ⇒ 不可见
 }
 
+// 限定者换算：源码拼写（可见名）→ 登记名（类声明表 / 方法表 / 符号表的键）。
+// 定位：本仓只有嵌套类一处让"可见名 ≠ 登记名"，但这一处会撕开三类使用点
+//   （变量成员访问 / 对象成员访问 / 限定调用），各配一次换算就必然漂移。
+// 源码锚点：ast/type.h:unqualifiedName 走反方向（登记名 → 裸名，learn/62）；
+//   [basic.lookup.qual]/1 规定限定者先按类型名解析 —— 解析出的类型名就是登记名。
+// 动机：内核（m_classDecls / resolveQualifiedField / findStaticDataMember /
+//   findMethodInClass）统一吃登记名是正确的口径，本函数只负责把调用方的
+//   源拼写翻译过去，不改变任何内核判据（判据单点）。
+// demo：A::B::C 类内 registeredClassName("C") ⇒ "A::B::C"；
+//   ("B::C") ⇒ "A::B::C"（经外层类的嵌套表）；（具体类名）⇒ 原样；
+//   （不可见 / 非类）⇒ 原样返回，交调用方落到符号表 / 裸名兜底路径。
+std::string SemanticAnalyzer::registeredClassName(const std::string& qualifier) {
+    // ★ 必须【逐段】解析：lookupVisibleType 只回答"单段名在这里可见吗"，
+    //   而限定名是 [basic.lookup.qual]/1 的"每一段以前一段解析出的类为上下文"。
+    //   单段情形（`C`）直接命中；多段（`B::C` / `A::B::C`）第一段按完整可见性规则
+    //   找，后续段只在前一段类的嵌套表里找 —— 嵌套表存的是【直接】嵌套类，
+    //   所以 `B::C` 不能指望在 A 的嵌套表里直接看到 C。
+    std::string result;              // 已解析出的登记名；空 ⇒ 还没解析出类
+    std::string rest = qualifier;
+    while (true) {
+        const auto sep = rest.find("::");
+        const std::string seg = (sep == std::string::npos) ? rest : rest.substr(0, sep);
+        std::string next;
+        if (result.empty()) {
+            VisibleType hit = lookupVisibleType(seg);
+            // 首段不是类（命名空间 / 不可见）⇒ 原样返回，交调用方走符号表扁平键路径。
+            if (!hit.type || !hit.type->isClass()) return qualifier;
+            next = hit.type->name;
+        } else {
+            auto it = m_classDecls.find(result);
+            if (it == m_classDecls.end()) return qualifier;
+            for (auto& nested : it->second->nestedClasses) {
+                if (nested->name == result + "::" + seg && nested->classType) {
+                    next = nested->name;
+                    break;
+                }
+            }
+            if (next.empty()) return qualifier;   // 段不是该类的前缀嵌套类
+        }
+        result = next;
+        if (sep == std::string::npos) return result;
+        rest = rest.substr(sep + 2);
+    }
+}
+
 // 这个名字【声明过】吗（任意 kind：变量/函数/类型皆算）——裸名声明裁决的第二问。
 //   （第一问"它是不是可见的类型"见 lookupVisibleType。）
 // 为什么单列一个：clang 的 ClassifyName 答的是"它是什么"，本实现拆成两问，
@@ -3831,13 +3876,16 @@ TypePtr SemanticAnalyzer::inferNullptrLiteral(NullptrLiteralExpr&) {
 // 限定名不应退回无关作用域中的裸名。
 TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
     // [expr.prim.id.qual]：限定名字按完整路径查找；`A::x` 不能误命中其他作用域的 x。
+    // 限定者是源码拼写（可见名），内核吃登记名 ⇒ 先过 registeredClassName 换算
+    // （`C::v` / `B::C::v` 在 A::B::C 类内都要落到登记名 A::B::C）。
     if (auto sep = expr.name.rfind("::"); sep != std::string::npos
         && !m_currentClassName.empty()) {
-        const std::string qualifier = expr.name.substr(0, sep);
-        const std::string member    = expr.name.substr(sep + 2);
-        if (isClassOrBaseOf(m_currentClassName, qualifier)) {
+        const std::string qualifier    = expr.name.substr(0, sep);
+        const std::string member       = expr.name.substr(sep + 2);
+        const std::string qualifierCls = registeredClassName(qualifier);
+        if (isClassOrBaseOf(m_currentClassName, qualifierCls)) {
             QualifiedLookupResult hit =
-                resolveQualifiedField(m_currentClassName, qualifier, member);
+                resolveQualifiedField(m_currentClassName, qualifierCls, member);
             if (!hit.valid()) {
                 error(std::format("no member named '{}' in '{}'", member, qualifier),
                       expr.location);
@@ -3878,8 +3926,10 @@ TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
             const std::string qualifier = expr.name.substr(0, sep);
             const std::string member    = expr.name.substr(sep + 2);
             std::string declCls;
-            if (const StaticDataMember* sm =
-                    findStaticDataMember(qualifier, member, &declCls)) {
+            // 同一个换算：类外合法拼写本就等于登记名，这里换算不改变已有行为，
+            // 只是让"相对可见名"的写法（若将来在类外经 using 引入）不会静默跳过判据。
+            if (const StaticDataMember* sm = findStaticDataMember(
+                    registeredClassName(qualifier), member, &declCls)) {
                 checkMemberAccess(declCls, sm->access, member, expr.location);
             }
         }
@@ -4110,13 +4160,30 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     }
 
     // [basic.lookup.qual]：限定调用先解析限定者的可见类型，再使用登记名查询方法。
-    // 外层 A 内的 `B::sm()` 可解析到登记键 `A::B::sm`。
+    // 外层 A 内的 `B::sm()` 可解析到登记键 `A::B::sm`。换算单点在 registeredClassName。
+    // ★ 同时记下限定者解析出的【类】—— 它是"限定调用走类方法表"这条入口的起点类
+    //   （否则重载会撞上 m_functionMap 的覆盖语义：同名不同元数只剩最后一个，见 B73）。
+    std::string callQualifierClass;
+    const std::string calleeSpelling = funcName;   // 源码拼写（后面限定调用会被改写成裸名）
     if (auto sep = funcName.rfind("::"); sep != std::string::npos) {
         const std::string qualifier = funcName.substr(0, sep);
         const std::string member    = funcName.substr(sep + 2);
-        VisibleType qt = lookupVisibleType(qualifier);
-        if (qt.type && qt.type->isClass()) {
-            const std::string registered = qt.type->name + "::" + member;
+        const std::string cls = registeredClassName(qualifier);
+        if (m_classDecls.count(cls)) {
+            // 限定调用 = 【起点类】+【裸成员名】：类方法表里的名字是裸名（"sm"），
+            // 拿限定名去查方法表必然查不到（那是符号表 / 名字表的键口径，两回事）。
+            callQualifierClass = cls;
+            funcName = member;
+            if (calleeVar) calleeVar->name = member;
+            if (cls != qualifier) {
+                std::cout << std::format(
+                    "{}[call] 限定名 '{}::{}' ⇒ 登记名 '{}::{}'（嵌套类的可见名 ≠ 登记名）\n",
+                    inferIndent(), qualifier, member, cls, member);
+            }
+        } else {
+            // 命名空间限定（`N::f`）不是类方法，仍走普通查找：只把嵌套类的可见名
+            // 换成登记名（`B::C` ⇒ `A::B::C`），名字整体保留。
+            const std::string registered = cls + "::" + member;
             if (registered != funcName) {
                 std::cout << std::format(
                     "{}[call] 限定名 '{}' ⇒ 登记名 '{}'（嵌套类的可见名 ≠ 登记名）\n",
@@ -4187,12 +4254,17 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     // 别的类的方法，返回类型/参数全错。对照 clang：成员调用走 UnqualifiedIdExpr 的
     // 类作用域限定查找（BuildMemberCallExpr → LookupMember），普通名字查找只是兜底。
     // 前提：先补推导 callee 成员表达式，拿到 mem->object 的 resolvedType。
-    // 两个入口共用同一段判决，只差"搜索起点类"从哪来：
+    // 三个入口共用同一段判决，只差"搜索起点类"从哪来：
     //   ① `a.f()`：从对象类型来（MemberExpr 的 object 推导）；
     //   ② 类内裸调用 `f()`：从【当前类作用域】来（[basic.lookup.unqual]/7：
     //      非限定查找先查类作用域含基类，找到即停）。这条以前靠 m_functionMap 的
     //      裸名键凑合，与"类外裸调用成员名"共用一条路 ⇒ 后者静默通过并崩溃（B70）。
+    //   ③ 限定调用 `A::f()`：从【限定者解析出的类】来（[basic.lookup.qual]/1）。
+    //      ★ 必须进方法表，不能只查 m_functionMap 的 fullName 键：那里的键是
+    //      `类::方法名`，同名不同元数的重载互相覆盖，只剩最后注册的那个
+    //      ⇒ `A::sm(5)` 静默选中 `A::sm()`（B73 的重载面）。
     std::string   memberCallClass;   // 非空 ⇒ 走"类 → 方法表"这条判决
+    bool          qualifiedCall = false;   // ③ 与 ② 只差"没有对象时能不能隐式 this"
     std::shared_ptr<MemberExpr> memberCallee;  // 裸调用时为 null（符号回填走 calleeVar->name）
     if (expr.callee->kind == NodeKind::Member) {
         memberCallee = std::static_pointer_cast<MemberExpr>(expr.callee);
@@ -4204,16 +4276,31 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
         TypePtr objType = memberCallee->object->resolvedType;
         if (objType && objType->isPointer()) objType = objType->pointeeType;
         if (objType && objType->isClass()) memberCallClass = objType->name;
+    } else if (calleeVar && !callQualifierClass.empty()) {
+        memberCallClass = callQualifierClass;
+        qualifiedCall   = true;
     } else if (calleeVar && !m_currentClassName.empty()
                && funcName.find("::") == std::string::npos) {
         // ★ 只对【当前类是合法作用域】的情形生效：类外（m_currentClassName 为空）
-        //   或限定名（`A::sm`，另走 fullName 键）都不进这条。
+        //   或命名空间限定名（`N::f`，callQualifierClass 为空）都不进这条。
         memberCallClass = m_currentClassName;
     }
     // 类内裸调用 `f(...)` 在语义上等价于 `this->f(...)`。这里把它改写成成员访问形态：
     // CodeGen 对 VarExpr callee 按【普通函数】发射（实参从 %rdi 起），而被调方的
     // 第一个参数是 this ⇒ 带参调用整体错位（实测 `f(2)` 得 1 而非 3，BUGS.md B72）。
     // 写成 MemberExpr 后与 `this->f(...)` 走同一条发射路径，判据天然单点。
+    // 限定调用的诊断锚点：clang 指向限定名的【末段】（`A::f` 里的 `f`），
+    // 而 VarExpr 的 location 是名字起点 ⇒ 按"限定前缀长度"补列。
+    // demo：`    return A::f();` 里 location=(24,12) 名字 "A::f" ⇒ 锚点 (24,15)。
+    auto calleeNameLocation = [&]() -> SourceLocation {
+        if (!calleeVar) return expr.location;
+        SourceLocation loc = calleeVar->location;
+        const std::string bare = unqualifiedName(calleeSpelling);
+        if (bare.size() < calleeSpelling.size()) {
+            loc.column += static_cast<uint32_t>(calleeSpelling.size() - bare.size());
+        }
+        return loc;
+    };
     auto makeThisMemberCallee = [&](const std::string& name, const std::string& sym,
                                     const SourceLocation& loc) -> ExprPtr {
         auto thisVar = std::make_shared<VarExpr>("this");
@@ -4257,9 +4344,19 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                         } else if (method->isStatic) {
                             // 静态方法没有 this ⇒ 普通函数调用约定一致，按名字发射即可
                             calleeVar->name = method->mangledName;
+                        } else if (!qualifiedCall
+                                   || (!m_currentClassName.empty()
+                                       && isClassOrBaseOf(m_currentClassName, memberCallClass))) {
+                            // ② 裸调用恒在类内；③ 限定调用只有"限定者是当前类或其基类"
+                            //   才有隐式的 this（`A::f()` 写在 A 的成员函数里是合法的）。
+                            expr.callee = makeThisMemberCallee(unqualifiedName(funcName),
+                                                               method->mangledName, expr.location);
                         } else {
-                            expr.callee = makeThisMemberCallee(funcName, method->mangledName,
-                                                               expr.location);
+                            // [expr.ref]：非静态成员函数必须经由对象调用。
+                            // clang 同文案：call to non-static member function
+                            // without an object argument
+                            error("call to non-static member function without an object argument",
+                                  calleeNameLocation());
                         }
                         std::cout << std::format(
                             "{}[call] {}.{}({} args) → {}    [class-scoped member call{}]\n",
@@ -4292,9 +4389,14 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                                 memberCallee->resolvedCalleeSymbol = inst->mangledName;
                             } else if (inst->isStatic) {
                                 calleeVar->name = inst->mangledName;
+                            } else if (!qualifiedCall
+                                       || (!m_currentClassName.empty()
+                                           && isClassOrBaseOf(m_currentClassName, memberCallClass))) {
+                                expr.callee = makeThisMemberCallee(unqualifiedName(funcName),
+                                                                   inst->mangledName, expr.location);
                             } else {
-                                expr.callee = makeThisMemberCallee(funcName, inst->mangledName,
-                                                                   expr.location);
+                                error("call to non-static member function without an object argument",
+                                      calleeNameLocation());
                             }
                             std::cout << std::format(
                                 "{}[call] {}.{}({} args) → {}    "
@@ -5560,12 +5662,16 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     // 由 Parser 把 `Q::m` 拼成一整个成员名（与 `A::B` 名字串同源）。与 inferVar 的
     // 类内裸名形式共用 resolveQualifiedField 一个判据；这里多一件事：把权威偏移
     // 回填到 MemberExpr 上 —— 按裸名查会命中派生类隐藏字段那条，偏移是错的。
+    // 限定者同样过 registeredClassName：`this->B::v`（B 是外层类的嵌套类）与
+    // `this->A::B::v` 必须落到同一个登记名，否则 isClassOrBaseOf 判否、掉进下面
+    // 按裸名查成员的兜底路径（多继承隐藏同名成员时偏移就错了）。
     if (auto sep = expr.memberName.rfind("::"); sep != std::string::npos) {
-        const std::string qualifier = expr.memberName.substr(0, sep);
-        const std::string member    = expr.memberName.substr(sep + 2);
-        if (isClassOrBaseOf(actualType->name, qualifier)) {
+        const std::string qualifier    = expr.memberName.substr(0, sep);
+        const std::string member       = expr.memberName.substr(sep + 2);
+        const std::string qualifierCls = registeredClassName(qualifier);
+        if (isClassOrBaseOf(actualType->name, qualifierCls)) {
             QualifiedLookupResult hit =
-                resolveQualifiedField(actualType->name, qualifier, member);
+                resolveQualifiedField(actualType->name, qualifierCls, member);
             if (!hit.valid()) {
                 error(std::format("no member named '{}' in '{}'", member, qualifier),
                       expr.location);
@@ -5574,7 +5680,7 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
                 // 静态成员回填全局符号，CodeGen 走 RIP 寻址；读取时对象表达式仍求值并保留副作用。
                 {
                     std::string declCls;
-                    if (const StaticDataMember* sm = findStaticDataMember(qualifier, member,
+                    if (const StaticDataMember* sm = findStaticDataMember(qualifierCls, member,
                                                                          &declCls)) {
                         checkMemberAccess(declCls, sm->access, member, expr.location);
                     }
@@ -5584,7 +5690,7 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
                 // 类内初始化的 static const（常量表命中）没有存储 —— 读取折叠成
                 // 字面量；lookupStaticConst 沿基类链走，故从限定类起查。
                 int64_t folded = 0;
-                if (lookupStaticConst(qualifier, member, folded)) {
+                if (lookupStaticConst(qualifierCls, member, folded)) {
                     expr.staticConstFolded = true;
                     expr.staticConstValue  = folded;
                 }
@@ -5597,7 +5703,7 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
             }
             const FieldInfo* f = hit.field;
             // 声明类 = 字段真正落在哪个子对象里（sourceClass 空 ⇒ 限定者自身）。
-            checkMemberAccess(f->sourceClass.empty() ? qualifier : f->sourceClass,
+            checkMemberAccess(f->sourceClass.empty() ? qualifierCls : f->sourceClass,
                               f->access, member, expr.location);
             expr.resolvedFieldOffset = static_cast<int>(f->offset);
             expr.resolvedFieldSize   = f->size;
