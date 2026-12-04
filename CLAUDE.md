@@ -41,6 +41,42 @@
 
 ### 最近批次（完整记录）
 
+✅ **基类名的第三种口径已完成（BUGS.md B75，docs/learn/68）** ——
+★ 起点是用户在核对 learn/67 的 `registeredClassName` 时，指着 `semantic_analyzer.cpp:1988`
+问的那句「**这个地方的基类名字是裸名吗，因为下面注册的时候是全限定名**」—— 核实：
+`ClassDecl::baseClassNames` 存的是**源码写法**（第三种口径，既非裸名也非登记名），
+而下游**八个消费点**里七个按登记名读（`m_classTypes.find` 三 / 基类链 BFS 三 /
+类图邻接表 / CodeGen RTTI），只有 `resolveCtorInitTarget` 用 `unqualifiedName(bn)` 兜住了裸名。
+紧接着用户又追问「**还一种是 ns { class B{}; class D::B {}} 这种，是不是会有问题**」——
+实测发现命名空间那两形态比嵌套类那种**更常见**，而且是同一根因的第二、第三张脸。
+① **四张脸**（全部与 clang 对拍，修前全部 rc=1 `Base class 'X' not found`）：
+类内相对 `Inner` vs `Outer::Inner`（clang 4）／命名空间内裸名 `B` vs `ns::B`（clang 5）／
+跨层命名空间裸名 `X` vs `a::X`（clang 9）／命名空间内带段名 `inner::B` vs `outer::inner::B`（clang 7）。
+② **换算单点 `canonicalBaseName(spelled)` 三步**：① `registeredClassName`（类作用域可见名，
+命名空间链逐级外溯）② `m_currentNamespace + "::"` 前缀（★ **带段相对名的首段是命名空间不是类**，
+①必然落空，只能由这步兜住 —— 两问各命中一步）③ 都不中 ⇒ **原样返回**（不是为了放行，
+而是诊断要指向用户写的名字，且非法程序仍被拒收）。
+③ **写回 AST** 而不是每个消费点各换一次（`processClassDecl` 继承循环里
+`decl->baseClassNames[i] = canonicalBaseName(...)`）—— 八个点任一处"忘了换"就是静默断链，
+这是 B73 的教训（同一判据两份实现，只有一份对）。
+④ **clang 对照**：`Parser::ParseBaseClause` 只存 TypeSourceInfo，名字**在 Sema 解析**
+（`Sema::ActOnBaseSpecifier` / `CheckBaseSpecifier`）；`Sema::LookupUnqualified` 走 Scope 链。
+★ 值得记：**clang 的基类名从一开始就解析成声明指针**，根本不存在"名字口径"问题 ——
+这是"用字符串名字表代替符号引用"的结构性代价。
+测试 tests/unit/test_base_class_canon.cpp（`BaseClassCanon.*` **7 例**）+
+集成正例 52（rc=**26**，四类形态合一个程序，双对拍 clang；其中 `base()` 的裸调用真走到了
+基类链 BFS 这个消费点）+ 负例 53（类外裸名仍拒收）/ 54（诊断保留源码写法 `NoSuch`）；
+突变验证 **3/3** 两侧全红（`tools/verify-base-class-canon-mutations.sh`）。
+★ **m3 第一版不可观测**："查不到也硬拼名字"在全局作用域下拼出来的还是原样 ⇒ 两边都不红；
+改成「去掉存在性守卫」+ 把观测点放在**诊断文案**（54）上才两侧全红。
+全量 ctest 487 → **495**；集成 186 → **189** 份（新增 3 份，其余**逐字节零漂移**
+—— ★ 既有 186 份里没有一份用相对基类名，说明这条缺口此前零覆盖）；build 0 警告。
+文档 docs/learn/68 + BUGS.md B75 + ROADMAP §0.1 批 0-18 ✅ + README 计数器。
+★ **边界**：基类名**没有独立 `location`**（锚类声明起点，53 是 27:1 / clang 27:12）／
+不做 "did you mean"／`::ns::B` 前导全局限定未支持／基类合法性检查（`final`、重复基类、
+不完整类型）全无 —— 同一族但另立一批／★ 别混判：`struct D : B {}`（B 有用户构造、D 没有）
+修前 0 vs clang 1 是 **B68**，不是本条。
+
 ✅ **限定名的两种口径已完成（BUGS.md B73，docs/learn/67）** ——
 ★ 起点是用户核对 `registerFunction` 时连问三句：`semantic_analyzer.cpp:2641` 的
 `m_functionMap[fullName]` **覆盖语义**（同名不同元数的重载只剩最后一个）、`:3838` 的
@@ -203,45 +239,11 @@ Declare；平凡性 `Type::isTriviallyCopyableType`；发射 `CGClass.cpp:EmitCo
 （那是六大里第 1、6 项自己的缺口，`struct Inner{Inner(){v=5;}}; struct Outer{Inner m;};`
 ⇒ 0 vs clang 5）。
 
-✅ **嵌套类的构造/析构身份 + 初始化列表构造目标已完成（BUGS.md B60，docs/learn/62）** ——
-★ 起点是用户点单的一句观察：「`semantic_analyzer.cpp:2060` 这里的 `decl->name`
-**有可能是 `A::B::className` 了**」—— 核实后确认：**那两行名字比较是死分支**
-（`kind` 判据兜住了，改它观测不到任何行为变化），但紧跟其后的**合成**用登记名当函数名，
-而初始化列表的构造符号 CodeGen **又拼一遍** ⇒ 合法程序汇编期就炸。
-① **病灶**：`struct Outer{struct Inner{int v; Inner(int x){v=x;}}; Inner m; Outer():m(9){}};`
-⇒ clang rc=**9** / 修前 minicc **`as` 报 `junk '::Inner_Outer::Inner_1'`**（rc=1）；
-合成 ctor 名 = 登记名 ⇒ `Outer::Mem_int_Outer::Mem_int`，与用户写的 `Outer::Inner_Inner`
-**两种符号口径**。★ 这是 B42（构造符号 CodeGen 硬拼）漏改的第三条路径。
-② **判据单点**：`unqualifiedName`（`src/ast/type.h`）—— 构造函数的名字是**本类裸名**
-（[class.ctor]/1 的注入类名），限定前缀只是**作用域身份**（learn/49）。
-合成 ctor/dtor、实例化改名（`template_instantiation.cpp` 拿 `blueprintName` 比裸名恒为假）、
-CodeGen 兜底拼符号 —— 全部走它。
-③ **Sema 回填**：`CtorInitializer::{isBaseInit, ctorSymbol}`；
-`resolveCtorInitTarget`（Pass 1 的"成员是否存在"校验与 Pass 3 的回填**共用一份答案**）
-+ `pickBestByArgs`（与 `T x(args)` 同一套决议）⇒ CodeGen 只发符号。
-④ **连带的静默缺陷**：合成 ctor 名变裸名后，`registerFunction` 把成员按**裸名** define
-进全局符号表 ⇒ `namespace N { struct S { int x; }; } int main() { S; }`（clang 拒收
-`use of undeclared identifier 'S'`）**静默通过** —— 既有单测
-`NameVisibility.NamespaceTypeNotVisibleAtGlobalScope` 当场抓住。修法：**只登记自由函数**
-（[basic.lookup.unqual]/6）。★ 反方向也踩过：改成"用限定名登记" ⇒ 占用静态成员的
-`类名::成员名` 键空间 ⇒ `d.g()` 被误判成 static member（单测钉住）。
-⑤ **clang 对照**：合成默认构造用 `Context.DeclarationNames.getCXXConstructorName(ClassType)`
-（SemaDeclCXX.cpp:14356）；`Sema::BuildMemInitializer`（:4431）/ `Sema::BuildCXXConstructExpr`
-（:16431）选目标，CodeGen 的 `EmitCXXConstructExpr`（CGExprCXX.cpp:612）只读声明。
-测试 tests/unit/test_nested_class_ctor_identity.cpp（`NestedCtorIdentity.*` 8 例：裸名口径 /
-符号唯一 / 不重复合成 / 回填 / 基类目标 / 缺失目标拒收 / 成员名不泄漏 / 不误判 static）
-+ 集成 tests/lang/test_basics_39_nested_class_ctor.cpp（7 检查点，与 clang 对拍 rc=0）；
-突变验证 **10/10** 实跑变红（`tools/verify-nested-ctor-mutations.sh`，5 条判据 × 单测/集成两侧）。
-ctest 436 → **444**；集成 **106 份有意漂移**（合成 ctor/dtor 名字 + 成员函数退出全局符号表；
-★ **rc 与运行输出逐字节不变**，已重刷基线）；build 0 警告。
-文档 docs/learn/62（新）+ BUGS.md B60（连带登记 **B61**：`m_classLocals` 平表，
-不同块同名类对象串栈偏移）+ ROADMAP §0.1 批 0-11 标 ✅ + README 计数器（444 / 173 / learn 01..62）。
-★ **边界**：`p->v`（指针取**字段**）仍是既有缺口（B50 同族；本批集成用例改用成员方法读值）／
-`m_classLocals` 平表（**B61**）／嵌套类作基类（B43 遗留）／委托构造与 NSDMI 未支持。
 
 
 
-### 历史批次索引（59 批 → 产物指针）
+
+### 历史批次索引（60 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -304,6 +306,7 @@ ctest 436 → **444**；集成 **106 份有意漂移**（合成 ctor/dtor 名字
 | 57 | 构造函数身份收口（kind 唯一判据，判据搬到 parser，BUGS.md B69，docs/learn/65） | learn/65 ｜ B69 ｜ tests×2 |
 | 58 | 成员名字的作用域边界（键空间 + 两个入口一段判决 + this-> 改写，BUGS.md B70/B71/B72，docs/learn/66） | learn/66 ｜ B70/B71/B72 ｜ tests×4 |
 | 59 | 限定名的两种口径（换算单点 registeredClassName + 限定调用接方法表，BUGS.md B73，docs/learn/67） | learn/67 ｜ B73/B74 ｜ tests×5 |
+| 60 | 基类名的第三种口径（源码写法 → 登记名，写回 AST；BUGS.md B75，docs/learn/68） | learn/68 ｜ B75 ｜ tests×5 |
 
 ### 交接状态
 

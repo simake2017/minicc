@@ -479,6 +479,19 @@ private:
     // demo：registeredClassName("C") 在 A::B::C 类内 ⇒ "A::B::C"；
     //   ("B::C") ⇒ "A::B::C"；(具体类名) ⇒ 原样；(不可见) ⇒ 原样（交调用方走兜底路）。
     std::string registeredClassName(const std::string& qualifier);
+    // ── 基类名口径换算：源码写法 → 登记名（继承关系三类消费点共用的唯一入口）──
+    // 定位：`struct D : Base` 里的 `Base` 是【声明写法】，而 `m_classTypes` /
+    //   `m_classDecls` / 基类链 BFS / CodeGen 的 RTTI 表都拿它当【登记名】用 ——
+    //   两者只在"相对写法"下不等（类内的嵌套类、命名空间内的裸名/带段名）。
+    // 源码锚点：[basic.lookup.unqual]/7 的查找顺序（类作用域 → 命名空间 → 全局）；
+    //   `processNamespaceDecl`（semantic_analyzer.cpp:1644）在【登记时】给类名加
+    //   `m_currentNamespace` 前缀，基类名这条侧路一直没人加，这就是缺口。
+    // 动机：换算必须发生在登记表就位之后（parser 已无作用域事实，Stage 3 退场），
+    //   且必须【写回 AST】—— 下游 8 个消费点各写一遍换算就必然漂移（learn/67 的教训）。
+    // demo：类内 `Inner` ⇒ `Outer::Inner`；`ns` 内裸名 `B` ⇒ `ns::B`；
+    //   `outer` 内 `inner::B` ⇒ `outer::inner::B`；写全的 `ns::B` 原样；
+    //   类外裸名（非法程序）⇒ 原样返回，调用方照旧报 Base class not found。
+    std::string canonicalBaseName(const std::string& spelled);
     // 这个名字声明过吗（任意 kind：变量/函数/类型）——裸名声明裁决的第二问。
     bool isNameDeclared(const std::string& name);
     // 这个名字是【可见的模板名】吗（类模板 / 别名模板蓝图）——

@@ -93,6 +93,7 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B70](#b70-成员方法名在类外可裸调用编译通过运行-sigsegv) | `struct A{int v;A(){v=7;}int f(){return v;}}; int main(){return f();}` ⇒ clang `use of undeclared identifier 'f'` / minicc **编译 rc=0、运行 SIGSEGV**：成员方法占了 `m_functionMap` 的**裸名键**，类外裸调用直接命中并发射成员调用，`this` 从未被传 | `src/sema/semantic_analyzer.cpp`（`registerFunction` 的裸名键 + `inferCall` ④ 兜底） | **大**（非法程序静默通过 + 崩溃） | ✅ 已修 |
 | [B71](#b71-成员名在类外可裸用诊断退化到链接期) | `struct A{int f();}; int main(){int x = f;}` ⇒ clang `use of undeclared identifier 'f'` / minicc Sema 静默通过、落到 `[LINK ERROR]`：`inferVar` 的函数名兜底直接取裸名键的返回类型 | `src/sema/semantic_analyzer.cpp:3948`（`inferVar` ③） | 中（诊断退化到链接期） | ✅ 已修 |
 | [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
+| [B75](#b75-基类名的第三种口径源码写法--登记名) | `struct Outer{struct Inner{};struct D:Inner{};}` / `namespace ns{struct D:B{};}` / `namespace outer{struct D:inner::B{};}` ⇒ 全部 `Base class 'X' not found`：`baseClassNames` 存**源码写法**，而类型表/基类链/类图/CodeGen 八个消费点全按**登记名**读 | `src/sema/semantic_analyzer.cpp`（新增 `canonicalBaseName` + `processClassDecl` 继承循环写回 AST） | **大**（四类合法程序被拒收；命名空间内继承几乎全灭） | ✅ 已修 |
 
 > ★ **索引欠账（历史遗留，已补）**：B33、B37~B46 一度**未补进上表**（条目正文都在，
 > 只是索引没跟上）—— 本表自 B36 之后断档；2026-11-11 已把缺失行补齐。
@@ -4653,3 +4654,59 @@ int main() { return f(5) + f(); }
 
 **影响面**：任何自由函数重载（含模板推导出的实参重载）都会踩。成员重载不受影响
 （方法名带参数个数后缀）。
+
+---
+
+## B75. 基类名的第三种口径：源码写法 ≠ 登记名（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`canonicalBaseName` / `processClassDecl` 继承循环）, docs/learn/68
+
+```cpp
+struct Outer { struct Inner { int v; Inner() { v = 4; } };
+               struct D : Inner { D() : Inner() {} int g() { return v; } }; };
+int main() { Outer::D d; return d.g(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=4 |
+| minicc（修前） | rc=**1**，`Base class 'Inner' not found` |
+
+四张脸（全部与 clang 对拍，修前全部拒收）：
+
+| 形态 | 写法 vs 登记名 | clang |
+|---|---|---|
+| 类内相对 | `Inner` vs `Outer::Inner` | rc=4 |
+| 命名空间内裸名 | `B` vs `ns::B` | rc=5 |
+| 跨层命名空间裸名 | `X` vs `a::X` | rc=9 |
+| 命名空间内带段名 | `inner::B` vs `outer::inner::B` | rc=7 |
+
+**根因**：登记名是**登记时拼出来的**（`processClassDecl:1966` 嵌套类加外层前缀、
+`processNamespaceDecl:1644` 命名空间成员加命名空间前缀），而 `ClassDecl::baseClassNames`
+**从头到尾没有人拼** —— parser 原样记下源码写法。八个消费点（`m_classTypes.find`
+三处、基类链 BFS 三处、类图邻接表、CodeGen RTTI）里七个要求登记名，只有
+`resolveCtorInitTarget` 用 `unqualifiedName(bn)` 比裸名而自带兜底。
+这与 B73（表达式限定名）、B60（构造符号）是**同一根因的第三个域**。
+
+**修法**：
+
+- 新增 `canonicalBaseName(spelled)`，三步：① `registeredClassName`（类作用域可见名，
+  含命名空间链逐级外溯）② 前缀 `m_currentNamespace + "::"`（★ 带段相对名 `inner::B`
+  的首段是**命名空间不是类**，①必然落空，只能由这步兜住）③ 都不中 ⇒ **原样返回**
+  （不作放行，是为了诊断里保留用户写的名字，也保证非法程序仍被拒收）；
+- 在 `processClassDecl` 的继承循环里**写回 AST**（`decl->baseClassNames[i] = ...`），
+  下游八个消费点不必各换一次 —— 口径单点，避免"同一判据两份实现"（B73 的教训）；
+- 换算失败仍沿用既有文案 `Base class 'X' not found`（锚在类声明起点，基类名无独立 location）。
+
+**验证**：单测 `BaseClassCanon.*` **7 例** + 集成正例 52（rc=26，四类形态合一个程序，
+双对拍 clang）+ 负例 53（类外裸名仍拒收 rc=1）/ 54（诊断保留源码写法 `NoSuch`）。
+突变验证 **3/3** 两侧全红（`tools/verify-base-class-canon-mutations.sh`）。
+ctest 487 → **495**；集成 186 → **189** 份（新增 3 份），既有 186 份**逐字节零漂移**
+（★ 说明此前没有任何一份集成用例用相对基类名 —— 这条缺口零覆盖）。
+
+★ **边界**：基类名没有独立 `location`（锚类声明起点，53 是 27:1 / clang 27:12）／
+不做 "did you mean"／`::ns::B` 前导全局限定未支持／基类合法性检查（`final`、重复基类、
+不完整类型）全无 —— 同源但另立一批。
+★ 顺带澄清：`struct D : B {}`（B 有用户构造、D 没有）修前 minicc 跑 0 / clang 跑 1 ——
+那是 **B68**（合成默认构造不调基类构造），与本条无关，别混判。

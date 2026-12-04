@@ -803,6 +803,30 @@ std::string SemanticAnalyzer::registeredClassName(const std::string& qualifier) 
     }
 }
 
+// 基类名换算：源码写法 → 登记名。继承关系的三个消费面（类型表查找、基类链 BFS、
+// CodeGen 的 RTTI 表）都要求登记名，而 `ClassDecl::baseClassNames` 存的是源码写法。
+// 定位：第三种口径（声明写法）一直没有换算点 —— 见 docs/learn/68。
+// 源码锚点：[basic.lookup.unqual]/7 的查找顺序（类作用域 → 命名空间 → 全局）；
+//   登记名本身由 processNamespaceDecl（:1644）与 processClassDecl（:1966）拼出来。
+// 动机：只在 processClassDecl 的继承循环里换算并【写回 AST】，下游不再各写一遍。
+// demo：类内 `Inner` ⇒ `Outer::Inner`；`ns` 内裸名 `B` ⇒ `ns::B`；
+//   `outer` 内 `inner::B` ⇒ `outer::inner::B`；写全的 `ns::B` 原样；
+//   类外裸名（非法）⇒ 原样，交调用方报 Base class not found。
+std::string SemanticAnalyzer::canonicalBaseName(const std::string& spelled) {
+    // ① 类作用域可见名：嵌套类与"逐级外溯到外层命名空间"都由它答
+    //    （`Inner` 在 Outer::D 里 ⇒ Outer::Inner；`X` 在 a::b::Y 里 ⇒ a::X）。
+    const std::string viaClass = registeredClassName(spelled);
+    if (m_classDecls.count(viaClass)) return viaClass;
+    // ② 当前命名空间前缀：首段是【命名空间】时①必然落空（registeredClassName 只认类），
+    //    而登记名的拼法就是"当前命名空间 + 声明写法"（`inner::B` ⇒ `outer::inner::B`）。
+    if (!m_currentNamespace.empty()) {
+        const std::string viaNs = m_currentNamespace + "::" + spelled;
+        if (m_classDecls.count(viaNs)) return viaNs;
+    }
+    // ③ 都不中 ⇒ 原样返回：类外裸名继承命名空间内的类是非法的，不能让换算把它放行。
+    return spelled;
+}
+
 // 这个名字【声明过】吗（任意 kind：变量/函数/类型皆算）——裸名声明裁决的第二问。
 //   （第一问"它是不是可见的类型"见 lookupVisibleType。）
 // 为什么单列一个：clang 的 ClassifyName 答的是"它是什么"，本实现拆成两问，
@@ -1984,6 +2008,11 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
         decl->fields.clear();
 
         for (size_t baseIdx = 0; baseIdx < decl->baseClassNames.size(); ++baseIdx) {
+            // 基类名口径换算（唯一入口，见 docs/learn/68）：源码写法可能带"相对名"
+            // （类内的嵌套类 `Inner`、命名空间内的裸名 `B` / 带段 `inner::B`），
+            // 而下游全部按【登记名】查表。换算后【写回 AST】—— m_classTypes 查找、
+            // 基类链 BFS（m_classDecls）、类图邻接表、CodeGen 的 RTTI 表共用这一份。
+            decl->baseClassNames[baseIdx] = canonicalBaseName(decl->baseClassNames[baseIdx]);
             const std::string& baseName = decl->baseClassNames[baseIdx];
             auto baseIt = m_classTypes.find(baseName);
             if (baseIt == m_classTypes.end()) { // 这里就是要 必须先声明base 类才可以，必须要按照顺序去初始化才可以

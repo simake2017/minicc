@@ -108,6 +108,7 @@ add_executable(unit_tests
     tests/unit/test_ctor_return_type.cpp
     tests/unit/test_member_name_scope.cpp
     tests/unit/test_qualified_name_canon.cpp
+    tests/unit/test_base_class_canon.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp
