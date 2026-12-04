@@ -41,6 +41,69 @@
 
 ### 最近批次（完整记录）
 
+✅ **多继承 this 调整量的单一来源已完成（BUGS.md B78，docs/learn/70）** ——
+★ 起点是用户看 `_ZTV` 布局图时提的两句：「**这里好像没有把字段算进去**」（答：`_ZTV` 内部
+偏移只由「表头 16 + 槽数×8」决定，字段在**对象坐标**里 —— 两个坐标系，这话是对的）
+与「**而且外面已经算了 thunkAdjust 了**」—— 后半句戳中真问题。
+① **病灶**：经 `B*` 调 `D` 覆写函数时 `this` 要加 `-16`，而这个量**三处各算一遍**：
+Sema `entry.thunkAdjust = -(int)base.offset`（进标签名/日志）、CodeGen 次表头
+`.quad -(int)base.offset`（运行时真读的那个）、`emitThunk` 运行期读 `vptr[-2]`；
+★ 更糟的是 `emitThunk` 的**形参 `thunkAdjust` 只进 `emitComment`** —— 契约是装饰。
+⇒ 两处一旦漂移，就是"标签说 16、实际加 -24"，**编译、链接、rc 全照旧**，只有运行值错。
+② **修法**：唯一计算点 `BaseSubobject::offsetToTop`（`[relocate]` 里与 `sub.offset`
+同一处产出 `= -(int)offset`）；Sema 覆写裁定与 CodeGen 次表头都读它；
+`emitThunk` 改用形参发射 `addq $thunkAdjust, %rdi`（Itanium §2.4 的 non-virtual thunk：
+调整量是**编译期常量**），去掉 `vptr[-2]` 访存（顺带少一次 load）。
+③ **clang 对照**：`CodeGenFunction::EmitThunk`（CGVTables.cpp）/ `ApplyNonVirtualAndVirtualOffset`
+（非虚偏移走常量、虚偏移读 vtable）/ `ASTRecordLayout::getBaseClassOffset`（偏移唯一权威）。
+测试 tests/unit/test_thunk_adjust_single_source.cpp（`ThunkAdjust.*` **4 例**：
+① thunk 不含 vptr 读取 ② 次表头值 == thunk 立即数（同源）③ 主表头为 0 ④ 单继承不发 thunk）
++ 集成正例 57（rc=**52**，双对拍 clang；★ 覆写函数**读字段** —— 只返回常量则 this 错位
+看不出来，B68/learn/66 的同款教训）；
+突变验证 **3/3** 两侧全红（`tools/verify-thunk-adjust-mutations.sh`：m1 符号取反 ⇒ 运行 46；
+m2 计算点算错 ⇒ 101；**m3 表头与 thunk 脱钩 ⇒ 101** —— 编译链接全过，只有运行值变）。
+全量 ctest 503 → **508**；集成 191 → **192** 份，既有基线 **4 份有意漂移**（thunk 体 2 行）
+★ **rc 与运行输出逐字节不变**，已重刷基线；build 0 警告。
+文档 docs/learn/70 + BUGS.md B78 + ROADMAP §0.1 批 0-20 ✅ + README 计数器。
+★ **边界**：虚继承的 thunk（vbase 偏移是运行期量）未支持／协变返回的 thunk 未支持
+（B65 同族）／offset-to-top 槽仍发射但已无 thunk 消费它（靠单测钉住它与 thunk 同源）。
+
+✅ **相对限定名的命名空间链外溯已完成（BUGS.md B76，docs/learn/69）** ——
+★ 起点是用户对着 `semantic_analyzer.cpp:786` 问的那句「**这个地方是 ns 不可见么**」
+—— 核实：`lookupVisibleType` 只答**类型名**，而命名空间在符号表里**根本没有条目**
+（`SymbolKind` 七类无 Namespace，命名空间只是 `m_currentNamespace` 字符串）⇒
+「查不到」≠「不可见」，`:786` 的注释把两件事写在了一起。紧接着用户追问
+「**比如 ns { class B{}, class D:: ns::B {} 这样不行？**」—— 实测这种写法**本来就能过**
+（源码写法恰好等于登记名），真正失败的是另两张脸。
+① **两张脸**：**(a) 继承域** `namespace a{namespace b{struct D : b::C{}}}` ⇒
+clang rc=8 / 修前 `Base class 'b::C' not found`（`b` 是 `a` 的成员，外层可见）；
+**(b) 表达式域** `outer` 内 `inner::Q::sv` ⇒ clang rc=25 / 修前 `Undefined variable`
+（静态成员扁平键是 `outer::inner::Q::sv`，源码只写相对三段）。
+② **判据**：新增 `canonicalQualifiedName(spelled)` 三步 —— ① `registeredClassName`
+（类作用域可见名）② **命名空间链逐级外溯**（`m_currentNamespace` → 逐级去尾 → 空串；
+★ B75 的第②步只拼当前整串，`a::b` 内写 `b::C` 会得到 `a::b::b::C`，正确答案
+`a::b::C` 在**再外一层**）③ 都不中 ⇒ **原样**（诊断说用户写的名字，非法程序仍拒收）。
+`canonicalBaseName` 退化成一行的薄封装 —— 判据只有一份，按域命名的入口只为可读。
+③ **表达式域接入**：四个限定者使用点（`inferVar` 类内限定 / 符号表访问检查 /
+`inferMember` / `inferCall` 限定分解）改调新入口；`inferVar` 的符号表查找改成
+**先原拼写、查不到再按登记键查**一次（顺序反了会让全部既有基线多一行换算日志）。
+④ **clang 对照**：`Sema::LookupUnqualified` / `LookupQualifiedName`（SemaLookup.cpp）
+走 Scope 链；`Sema::ActOnIdExpression` 的 `CXXScopeSpec` 把限定名解析成 DeclContext
+—— clang 天生没有"扁平键"，本仓的 `m_symbolTable["类::成员"]` 才需要补名字。
+测试 tests/unit/test_qualified_name_ns_chain.cpp（`QualifiedNameNsChain.*` **6 例**，
+★ ③ 断言"写全的写法**不产生**换算日志" —— 防有人把换算挪到 lookup 之前）
++ 集成正例 55（rc=**25**，两域合一，双对拍 clang）+ 负例 56（rc=1，
+诊断仍含 `NoSuch::Q::sv`）；突变验证 **4/4** 两侧全红
+（`tools/verify-base-class-canon-mutations.sh`；★ **m2 只拼当前整串 vs m4 整档退场**
+两条都红 ⇒ 证明「当前档」与「外溯」各自承重）。
+全量 ctest 495 → **503**；集成 189 → **191** 份（新增 2 份，其余**逐字节零漂移**）；build 0 警告。
+文档 docs/learn/69 + BUGS.md B76（连带登记 **B77**：初始化列表不认限定构造名
+`D() : ns::B() {}` / `D() : Outer::Inner() {}` ⇒ parser 报 `Expected '(' after member name`
+—— 语法缺口，另立一批）+ ROADMAP §0.1 批 0-19 ✅ + README 计数器。
+★ **边界**：using 指令 / inline namespace / 别名命名空间不参与外溯／`::ns::B` 前导
+全局限定未支持／类模板名 `m_classTemplates` 的键口径未纳入／`obj.ns::m` 那种"命名空间
+当成员限定者"仍走原路（非法程序）。
+
 ✅ **基类名的第三种口径已完成（BUGS.md B75，docs/learn/68）** ——
 ★ 起点是用户在核对 learn/67 的 `registeredClassName` 时，指着 `semantic_analyzer.cpp:1988`
 问的那句「**这个地方的基类名字是裸名吗，因为下面注册的时候是全限定名**」—— 核实：
@@ -168,82 +231,19 @@ SIGSEGV**（`this` 从未被传）；**B71** 类外裸用成员名 ⇒ 诊断退
 全量 ctest 467 → **471**；集成 179 → **180** 份（新增 1 份，其余**逐字节零漂移**）；build 0 警告。
 文档 docs/learn/65 + BUGS.md B69（open → fixed）+ ROADMAP §0.1 批 0-15 ✅ + README 计数器。
 
-✅ **访问控制已完成（BUGS.md B67，docs/learn/64）** ——
-★ 起点是用户指着 `semantic_analyzer.cpp:2166` 问的那句「**这个地方不需要考虑是不是 public 么**」
-—— 顺着查下去：**不是那一处漏了，而是全仓没有一处读 `AccessModifier`**。
-① **病灶**：`class A{int v; public: A(){v=1;}}; int main(){ A a; return a.v; }` ⇒ clang rc=1
-`'v' is a private member of 'A'` / 修前 minicc **rc=0 静默通过**（运行 rc=1）。
-`class` 默认 private 是 parser 自己就写着的事实（`currentAccess = Private`）⇒ 影响面是
-**每个没写 `public:` 的 class 成员**。三层同时缺：**采集**（`StaticDataMember` / `FunctionDecl`
-都没有 access 字段，`parseMethodDecl` 的形参名还被注释成 `AccessModifier /*access*/`）+
-**判据**（全仓 `AccessModifier` 只写不读）+ **使用点**（查到就用）。
-② **判据单点** `checkMemberAccess(declClass, declAccess, member, loc)`：public / 同类 /
-嵌套类前缀（C++11 [class.access.nest]/1）/ protected + 派生 四条放行，其余报 clang 原文案；
-报错只点**裸名**（`A::sm` ⇒ `'sm'`），限定者由 "member of 'A'" 表达。
-③ **使用点八处**：`inferMember` 五（type-access 静态 / 限定名 / 裸字段 / 对象取 static / 成员方法）
-+ `inferCall` 二（重载冠军 / `m_functionMap` 扁平键）+ `inferVar` 一（类外限定名）。
-★ **后两处是实测抓出来的**：补完前六处后 `A::s` 与 `A::sm()` **仍然放行** ——
-静态成员在全局符号表里是**扁平键**（`A::s`），名字解析根本不经过类作用域。
-④ **static 的 access 从声明表查**：`findStaticDataMember`（沿基类链查
-`ClassDecl::staticDataMembers`），`Symbol` **故意不加** access ——
-**符号表管存在，声明表管可见性**；定义登记不看 access（clang 同款：成员挂进 DeclContext 不判）。
-⑤ **模板克隆随声明带 access**（`cloneMethod` + 两处 static 克隆），否则 `Box<int>` 的成员全退回 public。
-⑥ **clang 对照**：`SemaAccess::CheckAccess`（clang/lib/Sema/SemaAccess.cpp）由**使用点**调用；
-`BuildMemberReferenceExpr` / `LookupQualifiedName` 决议之后才判。
-测试 tests/unit/test_access_control.cpp（`AccessControl.*` **10 例**，含"定义登记不看 access"与
-"模板实例仍拦"两例）+ 集成正例 40（7 检查点，与 clang 对拍 rc=0）+ 负例 41/42/43/44（rc=1，文案逐字同 clang）；
-突变验证 **9/9** 实跑变红（`tools/verify-access-control-mutations.sh`，单测侧与集成侧**两侧全红**）。
-全量 ctest 453 → **467**；集成 174 → **179** 份（新增 5 份，其余 **逐字节零漂移**）；build 0 警告。
-★ **m9 的集成侧一度漏网**：前三个负例都不碰模板实例 ⇒「克隆不带 access」只在单测侧变红。
-补负例 `test_basics_44_access_control_template_error.cpp`（`Box<int> b; b.priv()`，rc=1，双 clang 对拍）
-后才两侧全红 —— **每一处判据都要问一句「集成侧有能观测到它的程序吗」**。
-文档 docs/learn/64 + BUGS.md B67 + ROADMAP §0.1 批 0-13 ✅（连带登记 **B68** + 批 0-14）+ README 计数器。
-★ **边界**：friend 未支持／`private`/`protected` **继承** parser 仍拒收／protected 的
-"必须经派生类对象"未做（[class.protected]/1 后半句）／构造析构的访问未检查／
-类内**裸名**访问走 `inferVar` 名字查找，不拦"派生类裸名取基类 private"。
+
 ★ **顺带撞出**：**B68** —— `struct B{int p; B(){p=5;} int getp(){return p;}}; struct D:B{}; D d; d.getp()`
 ⇒ clang 5 / minicc **0**（合成 `D::D()` 只建子对象、**不调 `B::B()`**，静默算错）。
 撞见过程：本批集成用例最初用「基类 protected **字段**」当载体 ⇒ minicc 跑 0、clang 跑 5。
 ★ 写测试能撞出无关的静默缺陷，这是最近三批里第二次（B66 也是这么撞出来的）。
 
-✅ **六个特殊成员补齐：默认生成拷贝/移动构造与拷贝/移动赋值（BUGS.md B66，docs/learn/63）** ——
-★ 起点是用户问的那句「**是不是没有默认构造/拷贝构造/拷贝赋值/移动构造/移动赋值/析构这个规则**」
-—— 实测确认：**六个里只做了两个**（默认构造 + 析构），中间四个既没有声明也没有调用点。
-① **病灶**：`isTrivialCopy` / `isClassAssign` 两个标志位**无条件**置位 ⇒
-`struct S{int v; S(){v=1;} S(const S& o){v=o.v+100;}}; S a; S b = a;` ⇒
-clang rc=**101** / 修前 minicc rc=**1**（用户拷贝构造**从未被调用**，静默算错）。
-★ 日志还写着"平凡拷贝（**无用户拷贝构造**）"—— 判据根本没看。
-② **判据单点**：`isTriviallyCopyable`（[class.prop]/1 简化版）：用户声明了析构或任一特殊成员、
-或任一成员/基类不可平凡复制 ⇒ 不可平凡复制。**平凡 ⇒ 就地逐字节（零漂移）；
-不平凡 ⇒ 回填符号 + 发真实调用**。
-③ **身份落在声明上**：`FunctionDecl::specialKind`（拷贝/移动构造名字相同、参数个数相同；
-拷贝/移动赋值连名字都同为 `operator=`）⇒ 用户手写的也**按首形参形态打同一个标**
-（[class.copy.ctor]/1,5），`findSpecialMember` 只认标记（突变 m6：去掉打标 ⇒ 三例同时红）。
-④ **CodeGen 逐成员展开**：合成函数 body 是空块，`emitDefaultedSpecialMember` 按对象布局
-遍历 —— 类成员 `callq` 它的拷贝构造、标量 `rep movsb`（[class.copy.ctor]/9）；
-`_vptr` 不参与（字段从偏移 8 起，构造分支负责装）。
-⑤ **clang 对照**：`Sema::AddImplicitlyDeclaredMembers`（SemaDeclCXX.cpp:14027）逐个
-Declare；平凡性 `Type::isTriviallyCopyableType`；发射 `CGClass.cpp:EmitCopyOrMoveConstructor`。
-测试 tests/unit/test_special_members.cpp（`SpecialMembers.*` 9 例，断言性质：合成齐四个 /
-用户版本不重复合成 / 拷贝与移动符号不同 / 不平凡 ⇒ callq / 平凡 ⇒ 就地 movsb / 类成员递归 /
-赋值走 operator= / vptr 不参与）+ 集成 tests/lang/test_basics_40_special_members.cpp
-（12 检查点，与 clang 对拍 rc=0）；突变验证 **6/6** 单测实跑变红、5/6 集成侧同样红
-（m5 集成侧不可观测：合成的拷贝赋值本身逐字节，只能由汇编断言钉住）。
-全量 ctest 444 → **453**；集成 **174** 份（新增 1 份、**112 份有意漂移** —— 每类多 4 个
-合成函数体 + 若干 `[special]` / `[sema:self]` 日志行；★ **rc 与运行输出逐字节不变**，
-已重刷基线）；build 0 警告。
-文档 docs/learn/63 + BUGS.md B66 + ROADMAP §0.2 L2（标"第一步完成"）+ README 计数器。
-★ **边界**：移动构造/移动赋值的**调用点不可达**（`T b = T(x);` 与 `T b = f();` 都走
-拷贝省略，`b = T();` 的空实参构造表达式尚未识别）／用户手写 `operator=` 要 M0 运算符重载／
-模板实例类不合成（实例化不经 `processClassDecl`）／**合成的默认构造与析构仍不递归成员**
-（那是六大里第 1、6 项自己的缺口，`struct Inner{Inner(){v=5;}}; struct Outer{Inner m;};`
-⇒ 0 vs clang 5）。
 
 
 
 
 
-### 历史批次索引（60 批 → 产物指针）
+
+### 历史批次索引（62 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -307,6 +307,8 @@ Declare；平凡性 `Type::isTriviallyCopyableType`；发射 `CGClass.cpp:EmitCo
 | 58 | 成员名字的作用域边界（键空间 + 两个入口一段判决 + this-> 改写，BUGS.md B70/B71/B72，docs/learn/66） | learn/66 ｜ B70/B71/B72 ｜ tests×4 |
 | 59 | 限定名的两种口径（换算单点 registeredClassName + 限定调用接方法表，BUGS.md B73，docs/learn/67） | learn/67 ｜ B73/B74 ｜ tests×5 |
 | 60 | 基类名的第三种口径（源码写法 → 登记名，写回 AST；BUGS.md B75，docs/learn/68） | learn/68 ｜ B75 ｜ tests×5 |
+| 61 | 相对限定名的命名空间链外溯（表达式域 + 继承域共用换算；BUGS.md B76，docs/learn/69） | learn/69 ｜ B76/B77 ｜ tests×4 |
+| 62 | 多继承 this 调整量的单一来源（offsetToTop + thunk 立即数；BUGS.md B78，docs/learn/70） | learn/70 ｜ B78 ｜ tests×3 |
 
 ### 交接状态
 

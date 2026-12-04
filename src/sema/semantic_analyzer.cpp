@@ -783,7 +783,21 @@ std::string SemanticAnalyzer::registeredClassName(const std::string& qualifier) 
         std::string next;
         if (result.empty()) {
             VisibleType hit = lookupVisibleType(seg);
-            // 首段不是类（命名空间 / 不可见）⇒ 原样返回，交调用方走符号表扁平键路径。
+            // 首段必须是【类名】。本函数只答"这个单段名是不是一个可见的类"，
+            // 下面三种情况查不到，共用这条返回路径（都原样返回，由调用方决定兜底还是报错）：
+            //   ① 命名空间段 —— 它【可见】，只是命名空间在符号表里没有条目
+            //      （SymbolKind 七类见 semantic_analyzer.h:24，无 Namespace；
+            //        命名空间只是 m_currentNamespace 这个字符串前缀）⇒ 本函数答不了，
+            //      补全交给 canonicalQualifiedName 的「命名空间链逐级外溯」。
+            //   ② 真不可见 —— 类外的裸名 `B` 看不见 ns::B ⇒ 原样，调用方报 not found。
+            //   ③ 可见但不是类 —— `using MyInt = int;` 的 MyInt ⇒ 原样。
+            // 例（均在 A::B::C 类内、别名 MyInt=int 的前提下）：
+            //   "C"        ⇒ "A::B::C"（①0 本类注入名）
+            //   "B::C"     ⇒ "A::B::C"（首段 B 是外层类，后续段走嵌套表）
+            //   "C::xxx"   ⇒ "A::B::C::xxx"（同上，逐段推进）
+            //   "inner::Q" ⇒ 原样（①：首段 inner 是命名空间）
+            //   "NoSuch::Q"⇒ 原样（②：NoSuch 到处都没有）
+            //   "MyInt::x" ⇒ 原样（③：MyInt 可见，但解糖后不是类）
             if (!hit.type || !hit.type->isClass()) return qualifier;
             next = hit.type->name;
         } else {
@@ -803,28 +817,61 @@ std::string SemanticAnalyzer::registeredClassName(const std::string& qualifier) 
     }
 }
 
-// 基类名换算：源码写法 → 登记名。继承关系的三个消费面（类型表查找、基类链 BFS、
-// CodeGen 的 RTTI 表）都要求登记名，而 `ClassDecl::baseClassNames` 存的是源码写法。
-// 定位：第三种口径（声明写法）一直没有换算点 —— 见 docs/learn/68。
-// 源码锚点：[basic.lookup.unqual]/7 的查找顺序（类作用域 → 命名空间 → 全局）；
-//   登记名本身由 processNamespaceDecl（:1644）与 processClassDecl（:1966）拼出来。
-// 动机：只在 processClassDecl 的继承循环里换算并【写回 AST】，下游不再各写一遍。
-// demo：类内 `Inner` ⇒ `Outer::Inner`；`ns` 内裸名 `B` ⇒ `ns::B`；
-//   `outer` 内 `inner::B` ⇒ `outer::inner::B`；写全的 `ns::B` 原样；
-//   类外裸名（非法）⇒ 原样，交调用方报 Base class not found。
-std::string SemanticAnalyzer::canonicalBaseName(const std::string& spelled) {
-    // ① 类作用域可见名：嵌套类与"逐级外溯到外层命名空间"都由它答
-    //    （`Inner` 在 Outer::D 里 ⇒ Outer::Inner；`X` 在 a::b::Y 里 ⇒ a::X）。
+// 限定名换算：源码拼写 → 登记名（表达式域与继承域共用的那一个换算点）。
+// 定位：本仓的登记名带作用域前缀（processNamespaceDecl:1644 给命名空间成员加前缀、
+//   processClassDecl:1966 给嵌套类加外层类前缀），而源码可以写【相对写法】——
+//   换算就是把相对写法补成登记名，让内核（m_classDecls / resolveQualifiedField /
+//   findStaticDataMember / 类方法表）只认一种键（判据单点）。
+// 源码锚点：[basic.lookup.unqual]/7 的查找顺序 —— 类作用域（含基类）→ 当前命名空间
+//   → 逐级外层命名空间 → 全局；本函数按同一顺序试候选名，先命中者即答案。
+// 动机：① registeredClassName 只答"首段是类"的限定名，首段是命名空间时它答不了；
+//   ② 补全必须【逐级外溯】，不能只拼当前命名空间整串 —— 否则 a::b 内写 `b::C`
+//   会试出 a::b::b::C（不存在）而漏掉正确答案 a::b::C（b 是 a 的成员，外层可见）。
+// demo（★ 看候选列：左→右逐级外溯，命中即停）：
+//   当前命名空间   源码写法        候选名（逐级外溯）                 结果
+//   outer         inner::B       outer::inner::B                    outer::inner::B
+//   a::b          b::C           a::b::b::C ✗, a::b::C ✔            a::b::C
+//   outer         inner::Q::sv   （只换限定者 inner::Q，见 inferVar）  outer::inner::Q
+//   ns            B（裸名）       —— 第一步 registeredClassName 命中    ns::B
+//   a::b          X（X 在 a 里）  —— 第一步的命名空间链外溯命中          a::X
+//   全局          ns::B          等于登记名，原样（零漂移那条路）        ns::B
+//   任意          NoSuch::Q      三档都不中，原样（交调用方报 not found）NoSuch::Q
+std::string SemanticAnalyzer::canonicalQualifiedName(const std::string& spelled) {
+    // 第一步：类作用域可见名。裸名 `B`、类内相对 `Inner`、外层命名空间的 `X`
+    //   都由 registeredClassName 按类作用域链 + 命名空间链答出（它的①0/①a/①b 三级）。
     const std::string viaClass = registeredClassName(spelled);
     if (m_classDecls.count(viaClass)) return viaClass;
-    // ② 当前命名空间前缀：首段是【命名空间】时①必然落空（registeredClassName 只认类），
-    //    而登记名的拼法就是"当前命名空间 + 声明写法"（`inner::B` ⇒ `outer::inner::B`）。
-    if (!m_currentNamespace.empty()) {
-        const std::string viaNs = m_currentNamespace + "::" + spelled;
-        if (m_classDecls.count(viaNs)) return viaNs;
+
+    // 第二步：命名空间链逐级外溯 —— 给"首段是命名空间"的相对写法补前缀。
+    //   候选顺序即 [basic.lookup.unqual]/7 的由内向外。三档缺一档就有合法写法被拒：
+    //   a::b 内写 `b::C` 只有【a 那一档】能拼出 a::b::C（a::b 那档拼成 a::b::b::C）。
+    std::string scope = m_currentNamespace;
+    while (true) {
+        const std::string candidate = scope.empty() ? spelled : scope + "::" + spelled;
+        if (m_classDecls.count(candidate)) return candidate;
+        if (scope.empty()) break;
+        const size_t sep = scope.rfind("::");
+        scope = (sep == std::string::npos) ? std::string() : scope.substr(0, sep);
     }
-    // ③ 都不中 ⇒ 原样返回：类外裸名继承命名空间内的类是非法的，不能让换算把它放行。
+
+    // 第三步：都不中 ⇒ 原样返回。两个用处（都是被判据钉住的）：
+    //   ① 诊断要指向用户写的名字 —— `Base class 'NoSuch' not found`，而不是
+    //      换算出来的 `ns::NoSuch`（换算过程不能把根因从用户眼前遮走）；
+    //   ② 非法程序仍被拒收 —— 补全是"查到了才用"，不是"拼一个出来就用"。
     return spelled;
+}
+
+// 基类名换算：继承域对 canonicalQualifiedName 的薄封装（口径与表达式域同一份）。
+// 定位：`ClassDecl::baseClassNames` 存的是源码写法，而三个消费面（类型表查找、
+//   基类链 BFS、CodeGen 的 RTTI 表）都要求登记名 —— 见 docs/learn/68。
+// 源码锚点：[class.derived]/1（基类子句按类型名解析，遵循 [basic.lookup.unqual]/7）。
+// 动机：保留这个按域命名的入口，调用点（processClassDecl 的继承循环）读起来
+//   才知道"这里换的是基类名"，而判据本身只有 canonicalQualifiedName 一份实现。
+// demo：类内 `Inner` ⇒ `Outer::Inner`；`ns` 内裸名 `B` ⇒ `ns::B`；
+//   `outer` 内 `inner::B` ⇒ `outer::inner::B`；`a::b` 内 `b::C` ⇒ `a::b::C`；
+//   写全的 `ns::B` 原样；类外裸名（非法）原样，交调用方报 Base class not found。
+std::string SemanticAnalyzer::canonicalBaseName(const std::string& spelled) {
+    return canonicalQualifiedName(spelled);
 }
 
 // 这个名字【声明过】吗（任意 kind：变量/函数/类型皆算）——裸名声明裁决的第二问。
@@ -2163,6 +2210,10 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                     continue;   // primary 恒 0，无需打印（保持既有日志逐字节不变）
                 }
                 sub.offset = alignTo(place, 8); // 这里非常关键, 这里会对结束位置再做一次偏移，彻底锁死对应的位置
+                // this 调整量的【唯一计算点】：次基类子对象偏移取反（Itanium 的
+                // offset-to-top）。消费点三处（次表头 / thunk 的 addq / thunk 标签名）
+                // 都读这一个值，谁都不再自己写 -(int)offset（learn/70）。
+                sub.offsetToTop = -static_cast<int>(sub.offset);
                 auto bIt = m_classTypes.find(sub.baseClassName);
                 place = sub.offset + (bIt != m_classTypes.end()
                     ? bIt->second->classLayout.totalSize : 0);
@@ -2438,8 +2489,9 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                     overriddenInSecondary = true; // 覆写了，那么下面就不用在写了
                     // 覆写基类虚函数 → 自身也变成虚函数
                     method->isVirtual = true;
-                    // thunk 调整量：-(次基类子对象偏移)
-                    entry.thunkAdjust = -(int)base.offset;
+                    // thunk 调整量：直接取 [relocate] 阶段算好的 offsetToTop
+                    // （= -(子对象偏移)）—— 唯一计算点，不在调用点另算一遍。
+                    entry.thunkAdjust = base.offsetToTop;
                     std::cout << std::format("      ↳ override in secondary '{}': thunkAdjust={}\n",
                         base.baseClassName, entry.thunkAdjust);
                     break;
@@ -3905,13 +3957,14 @@ TypePtr SemanticAnalyzer::inferNullptrLiteral(NullptrLiteralExpr&) {
 // 限定名不应退回无关作用域中的裸名。
 TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
     // [expr.prim.id.qual]：限定名字按完整路径查找；`A::x` 不能误命中其他作用域的 x。
-    // 限定者是源码拼写（可见名），内核吃登记名 ⇒ 先过 registeredClassName 换算
-    // （`C::v` / `B::C::v` 在 A::B::C 类内都要落到登记名 A::B::C）。
+    // 限定者是源码拼写（可见名），内核吃登记名 ⇒ 先过 canonicalQualifiedName 换算
+    // （`C::v` / `B::C::v` 在 A::B::C 类内都要落到登记名 A::B::C；
+    //   `inner::Q::v` 在 outer 内要落到 outer::inner::Q —— 首段是命名空间那种）。
     if (auto sep = expr.name.rfind("::"); sep != std::string::npos
         && !m_currentClassName.empty()) {
         const std::string qualifier    = expr.name.substr(0, sep);
         const std::string member       = expr.name.substr(sep + 2);
-        const std::string qualifierCls = registeredClassName(qualifier);
+        const std::string qualifierCls = canonicalQualifiedName(qualifier);
         if (isClassOrBaseOf(m_currentClassName, qualifierCls)) {
             QualifiedLookupResult hit =
                 resolveQualifiedField(m_currentClassName, qualifierCls, member);
@@ -3945,7 +3998,25 @@ TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
     }
 
     // 1. 查符号表（从当前作用域向外搜索）
+    //    扁平键同样吃登记名：静态成员的键是 `登记类名::成员名`，而源码可写相对写法
+    //    （outer 内的 `inner::Q::sv` 要落到键 `outer::inner::Q::sv`）。
+    //    先按原拼写查（全限定写法一次命中 —— 零漂移的那条路），查不到再按换算结果查；
+    //    都不中则 expr.name 保持原拼写，下面的诊断才会说用户写的那份名字。
     Symbol* sym = m_symbolTable.lookup(expr.name);
+    if (!sym) {
+        if (auto sep = expr.name.rfind("::"); sep != std::string::npos) {
+            const std::string qualifier = expr.name.substr(0, sep);
+            const std::string member    = expr.name.substr(sep + 2);
+            const std::string canon     = canonicalQualifiedName(qualifier);
+            if (canon != qualifier && m_symbolTable.lookup(canon + "::" + member)) {
+                std::cout << std::format(
+                    "{}[resolve] 限定名 '{}' ⇒ 登记名 '{}::{}'（首段是命名空间）\n",
+                    inferIndent(), expr.name, canon, member);
+                expr.name = canon + "::" + member;   // CodeGen 按这个键取全局符号
+                sym = m_symbolTable.lookup(expr.name);
+            }
+        }
+    }
     if (sym) {
         // [class.access]：`A::s` 在全局符号表里是【扁平键】，名字解析绕过类作用域 ⇒
         // 类外的限定名在这里也要补一次可见性判据（与 inferMember 同一个函数）。
@@ -3956,9 +4027,9 @@ TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
             const std::string member    = expr.name.substr(sep + 2);
             std::string declCls;
             // 同一个换算：类外合法拼写本就等于登记名，这里换算不改变已有行为，
-            // 只是让"相对可见名"的写法（若将来在类外经 using 引入）不会静默跳过判据。
+            // 只是让"相对写法"（命名空间内的 `inner::Q::sv`）不会静默跳过判据。
             if (const StaticDataMember* sm = findStaticDataMember(
-                    registeredClassName(qualifier), member, &declCls)) {
+                    canonicalQualifiedName(qualifier), member, &declCls)) {
                 checkMemberAccess(declCls, sm->access, member, expr.location);
             }
         }
@@ -4189,7 +4260,8 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     }
 
     // [basic.lookup.qual]：限定调用先解析限定者的可见类型，再使用登记名查询方法。
-    // 外层 A 内的 `B::sm()` 可解析到登记键 `A::B::sm`。换算单点在 registeredClassName。
+    // 外层 A 内的 `B::sm()` 可解析到登记键 `A::B::sm`；命名空间内的 `inner::Q::f()`
+    // 可解析到 `outer::inner::Q::f`。换算单点在 canonicalQualifiedName。
     // ★ 同时记下限定者解析出的【类】—— 它是"限定调用走类方法表"这条入口的起点类
     //   （否则重载会撞上 m_functionMap 的覆盖语义：同名不同元数只剩最后一个，见 B73）。
     std::string callQualifierClass;
@@ -4197,7 +4269,7 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
     if (auto sep = funcName.rfind("::"); sep != std::string::npos) {
         const std::string qualifier = funcName.substr(0, sep);
         const std::string member    = funcName.substr(sep + 2);
-        const std::string cls = registeredClassName(qualifier);
+        const std::string cls = canonicalQualifiedName(qualifier);
         if (m_classDecls.count(cls)) {
             // 限定调用 = 【起点类】+【裸成员名】：类方法表里的名字是裸名（"sm"），
             // 拿限定名去查方法表必然查不到（那是符号表 / 名字表的键口径，两回事）。
@@ -5691,13 +5763,13 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     // 由 Parser 把 `Q::m` 拼成一整个成员名（与 `A::B` 名字串同源）。与 inferVar 的
     // 类内裸名形式共用 resolveQualifiedField 一个判据；这里多一件事：把权威偏移
     // 回填到 MemberExpr 上 —— 按裸名查会命中派生类隐藏字段那条，偏移是错的。
-    // 限定者同样过 registeredClassName：`this->B::v`（B 是外层类的嵌套类）与
+    // 限定者同样过 canonicalQualifiedName：`this->B::v`（B 是外层类的嵌套类）与
     // `this->A::B::v` 必须落到同一个登记名，否则 isClassOrBaseOf 判否、掉进下面
     // 按裸名查成员的兜底路径（多继承隐藏同名成员时偏移就错了）。
     if (auto sep = expr.memberName.rfind("::"); sep != std::string::npos) {
         const std::string qualifier    = expr.memberName.substr(0, sep);
         const std::string member       = expr.memberName.substr(sep + 2);
-        const std::string qualifierCls = registeredClassName(qualifier);
+        const std::string qualifierCls = canonicalQualifiedName(qualifier);
         if (isClassOrBaseOf(actualType->name, qualifierCls)) {
             QualifiedLookupResult hit =
                 resolveQualifiedField(actualType->name, qualifierCls, member);

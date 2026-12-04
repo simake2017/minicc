@@ -317,9 +317,10 @@ void CodeGen::emitVTable(const std::string& className, TypePtr classType) {
 
         emitData(std::format("    # ── secondary vtable for '{}' @ offset {} ──",
             base.baseClassName, base.offset));
-        // offset-to-top = -(子对象偏移)
+        // offset-to-top 直接取 Sema 回填的调整量（唯一计算点 = [relocate]），
+        // 与 thunk 的 addq 常量、thunk 标签名同源 —— 三处不可能各自漂移。
         emitData(std::format("    .quad {}                   # offset-to-top = {}（次基类 '{}' 子对象偏移取反）",
-            -(int)base.offset, -(int)base.offset, base.baseClassName));
+            base.offsetToTop, base.offsetToTop, base.baseClassName));
         emitData(std::format("    .quad {}       # RTTI type_info 指针（次表段的 typeinfo 与主表相同）", rttiLabel));
 
         // 次表虚函数条目（覆写项填 thunk 地址，非覆写项填基类函数地址）
@@ -344,16 +345,21 @@ void CodeGen::emitVTable(const std::string& className, TypePtr classType) {
     emitData("");
 }
 
-// 多继承覆写的 thunk 将次基类 this 调整为派生类地址，再跳转到目标方法。
-// 参考：Itanium C++ ABI §2.4。
+// 多继承覆写的 thunk：把次基类 this 调整为最派生对象地址，再跳到真实函数。
+// 定位：调整量是【编译期常量】（非虚继承时子对象偏移静态可知），由 Sema 的
+//   [relocate] 阶段算成 BaseSubobject::offsetToTop，经 VTableEntry::thunkAdjust 传进来。
+// 源码锚点：Itanium C++ ABI §2.4（non-virtual thunk 就是 `this += fixed_offset; jmp`）。
+// 动机：早先这里读 `vptr[-2]` 运行期取调整量，导致同一个量要在 Sema 与 CodeGen 各算一遍，
+//   形参 thunkAdjust 只进注释 —— 一旦两边取值不一致，标签说 16、实际加 -24 这种
+//   静默错位没有任何测试能看见（learn/70 的病灶）。
+// demo：adjust=-16 ⇒ `addq $-16, %rdi`；次基类指针 (D+16) 归顶成 D 之后直入 D_g。
 void CodeGen::emitThunk(const std::string& thunkLabel,
                         const std::string& funcLabel, int thunkAdjust) {
     emitComment(std::format("thunk {} → {} (adjust={})", thunkLabel, funcLabel, thunkAdjust));
     emit(std::format(".globl {}             # 导出 thunk 符号供链接器可见", thunkLabel));
     emit(std::format("{}:                   # thunk 跳板入口标签", thunkLabel));
-    emit("movq  (%rdi), %rax         # 从 this 首 8 字节读出 _vptr");
-    emit("movq  -16(%rax), %rcx      # vptr[-2] = offset-to-top（次基类→最派生偏移）");
-    emit("addq  %rcx, %rdi           # this += offset-to-top，归顶到最派生对象");
+    emit(std::format("addq  ${}, %rdi           # this += offset-to-top（编译期常量），归顶到最派生对象",
+        thunkAdjust));
     emit(std::format("jmp   {}              # 无条件跳转到真实函数（已归顶的 this 直入）", funcLabel));
     emit("");
 }

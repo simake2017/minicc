@@ -140,6 +140,11 @@ struct BaseSubobject {
     bool        isPrimary = false;    // 是否主基类（与派生类共享主表）
     uint32_t    vtableSegmentOffset = 0;  // 本表段在 _ZTV 符号内的字节偏移
                                           //（vptr = &_ZTV + 段偏移 + 16）
+    // 次基类→最派生对象的 this 调整量 = -(子对象偏移)。
+    // 唯一计算点在 Sema 的 [relocate] 阶段（与 offset 同时产出）；三个消费点
+    // （次表头的 offset-to-top / thunk 的 addq / thunk 标签名）都读它，
+    // 不再各自算一遍 -(int)offset —— 那是"同一判据两份实现"的老路（learn/70）。
+    int         offsetToTop = 0;
     std::vector<VTableEntry> entries;     // 次表槽位（仅非主多态基类有意义）
 };
 

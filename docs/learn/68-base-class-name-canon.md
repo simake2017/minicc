@@ -235,6 +235,12 @@ printf 'namespace ns { struct B { int v; }; }\nstruct D : B { int g(){return v;}
 2. 既有 186 份集成用例里**没有一份**用相对基类名 ⇒ 本批是**零漂移**（写回值与源码
    写法逐字相同），这也说明这条缺口此前一个测试都没覆盖到。
 
+> ★ **后续演进（2026-11-29，learn/69）**：本批的换算后来扶正为
+> `canonicalQualifiedName`（表达式域与继承域共用），第②步由"只拼当前命名空间整串"
+> 扩成**逐级外溯**。上文 `canonicalBaseName` 的三步描述仍然成立，但它现在是一行转发；
+> 突变脚本同名文件已扩展到 **4 条**（m2 只拼当前整串 / m4 整档退场，两条都红 ——
+> 证明「当前档」与「外溯」各自承重）。详见 [69](69-qualified-name-namespace-chain.md)。
+
 ## 8 真实版多做了什么、为什么
 
 - **基类名字解析成声明指针**：clang 的 `CXXBaseSpecifier` 直接持有 `TypeSourceInfo`

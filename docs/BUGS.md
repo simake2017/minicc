@@ -93,6 +93,9 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B70](#b70-成员方法名在类外可裸调用编译通过运行-sigsegv) | `struct A{int v;A(){v=7;}int f(){return v;}}; int main(){return f();}` ⇒ clang `use of undeclared identifier 'f'` / minicc **编译 rc=0、运行 SIGSEGV**：成员方法占了 `m_functionMap` 的**裸名键**，类外裸调用直接命中并发射成员调用，`this` 从未被传 | `src/sema/semantic_analyzer.cpp`（`registerFunction` 的裸名键 + `inferCall` ④ 兜底） | **大**（非法程序静默通过 + 崩溃） | ✅ 已修 |
 | [B71](#b71-成员名在类外可裸用诊断退化到链接期) | `struct A{int f();}; int main(){int x = f;}` ⇒ clang `use of undeclared identifier 'f'` / minicc Sema 静默通过、落到 `[LINK ERROR]`：`inferVar` 的函数名兜底直接取裸名键的返回类型 | `src/sema/semantic_analyzer.cpp:3948`（`inferVar` ③） | 中（诊断退化到链接期） | ✅ 已修 |
 | [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
+| [B78](#b78-多继承-this-调整量算了三遍thunk-形参是装饰) | `D : A, B` 经 `B*` 调用覆写函数时的 this 调整量 `-16` 在**三处各算一遍**（Sema `thunkAdjust` / 次表头 offset-to-top / thunk 运行期读 `vptr[-2]`），而 `emitThunk` 的形参只进注释 ⇒ 两处一旦漂移，"标签说 16、实际加 -24"编译链接全过、只有运行值变 | `src/sema/semantic_analyzer.cpp`（`[relocate]` 产出 `offsetToTop`）+ `src/codegen/codegen.cpp`（次表头 / `emitThunk`） | 中（潜伏错位，无测试可观测） | ✅ 已修 |
+| [B76](#b76-相对限定名的命名空间链不外溯基类与表达式两域) | `namespace a{namespace b{struct D:b::C{};}}` ⇒ clang rc=8 / minicc `Base class 'b::C' not found`；`outer` 内 `inner::Q::sv` ⇒ clang rc=25 / minicc `Undefined variable`：换算只拼当前命名空间整串，不外溯；且表达式域根本没接换算（扁平键 + 三个限定者使用点） | `src/sema/semantic_analyzer.cpp`（`canonicalQualifiedName` + `inferVar` 符号表两段查） | **大**（合法程序被拒；命名空间内相对写法几乎全灭） | ✅ 已修 |
+| [B77](#b77-初始化列表不认限定的构造函数名parser-层) | `struct D : B { D() : ns::B() {} };` ⇒ clang 通过 / minicc `[Parse Error] Expected '(' after member name in initializer`：mem-initializer 只接受裸名，`ns::B` / `Outer::Inner` 这类限定构造名在 parser 就断 | `src/parse/parser.cpp`（parseCtorInitializer 的成员名解析） | 中（合法程序被拒；构造名限定写法常见） | ⬜ 未修 |
 | [B75](#b75-基类名的第三种口径源码写法--登记名) | `struct Outer{struct Inner{};struct D:Inner{};}` / `namespace ns{struct D:B{};}` / `namespace outer{struct D:inner::B{};}` ⇒ 全部 `Base class 'X' not found`：`baseClassNames` 存**源码写法**，而类型表/基类链/类图/CodeGen 八个消费点全按**登记名**读 | `src/sema/semantic_analyzer.cpp`（新增 `canonicalBaseName` + `processClassDecl` 继承循环写回 AST） | **大**（四类合法程序被拒收；命名空间内继承几乎全灭） | ✅ 已修 |
 
 > ★ **索引欠账（历史遗留，已补）**：B33、B37~B46 一度**未补进上表**（条目正文都在，
@@ -4710,3 +4713,138 @@ ctest 487 → **495**；集成 186 → **189** 份（新增 3 份），既有 18
 不完整类型）全无 —— 同源但另立一批。
 ★ 顺带澄清：`struct D : B {}`（B 有用户构造、D 没有）修前 minicc 跑 0 / clang 跑 1 ——
 那是 **B68**（合成默认构造不调基类构造），与本条无关，别混判。
+
+---
+
+## B76. 相对限定名的命名空间链不外溯（基类与表达式两域）（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`canonicalQualifiedName` / `inferVar` 的符号表两段查 / `inferCall` 限定分解）, docs/learn/69
+
+```cpp
+namespace a { namespace b {
+    struct C { int v; C() { v = 8; } };
+    struct D : b::C { D() : C() {} int g() { return v; } };   // b 是 a 的成员，外层可见
+} }
+namespace outer {
+    namespace inner { struct Q { static int sv; int v; Q() { v = 3; } }; }
+    int inner::Q::sv = 11;
+    struct D { int g() { return inner::Q::sv; } };
+}
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | 8 ／ 25 |
+| minicc（修前） | `Base class 'b::C' not found` ／ `Undefined variable 'inner::Q::sv'` |
+
+**根因（两条）**：
+
+1. **换算只拼当前命名空间整串**（B75 的第②步）：`a::b` 内写 `b::C` 会试出
+   `a::b::b::C`（不存在），漏掉正确答案 `a::b::C` —— 那在**再外一层的 `a`** 上。
+   [basic.lookup.unqual]/7 的查找是**逐级外溯**的，候选顺序就是这三档。
+2. **表达式域没接换算**：静态成员的扁平键是 `登记类名::成员名`（`outer::inner::Q::sv`），
+   源码只写相对前三段 ⇒ `m_symbolTable.lookup("inner::Q::sv")` 落空；
+   `inferVar` 的类内限定分支也会拿 `inner::Q` 去 `isClassOrBaseOf` 而静默跳过。
+
+**修法**：
+
+- 新增 `canonicalQualifiedName(spelled)`：第一步 `registeredClassName`（类作用域可见名），
+  第二步**命名空间链逐级外溯**（`m_currentNamespace` → 逐级去掉尾段 → 空串），
+  第三步都不中 ⇒ **原样返回**（诊断说用户写的名字，非法程序仍拒收）；
+- `canonicalBaseName` 退化成一行转发（判据只有一份，按域命名的入口保留可读性）；
+- 四个表达式使用点（`inferVar` 类内限定 / 符号表访问检查 / `inferMember` / `inferCall`
+  限定分解）改调新入口；`inferVar` 的符号表查找改成**先原拼写、查不到再按登记键查**
+  一次，命中后回填 `expr.name`（CodeGen 按它取全局符号）。
+
+**验证**：单测 `QualifiedNameNsChain.*` **6 例** + 集成正例 55（rc=**25**，两域合一，
+双对拍 clang）+ 负例 56（rc=1，诊断含 `NoSuch::Q::sv`）；突变验证 **4/4** 两侧全红
+（`tools/verify-base-class-canon-mutations.sh`，m2「只拼当前整串」与 m4「整档退场」
+证明"当前档"与"外溯"各自承重）。ctest 495 → **503**；集成 189 → **191** 份，
+既有 189 份**逐字节零漂移**。
+
+★ **边界**：using 指令 / inline namespace / 别名命名空间不参与外溯／`::ns::B` 前导
+全局限定未支持／类模板名不走本换算。
+
+---
+
+## B77. 初始化列表不认限定的构造函数名（parser 层）（open）
+
+- severity: medium ｜ status: **open** ｜ related: `src/parse/parser.cpp`
+  （parseCtorInitializer 的成员名解析）, docs/learn/69 §6
+
+```cpp
+namespace ns { struct B { int v; B() { v = 6; } };
+               struct D : B { D() : ns::B() {} int g() { return v; } }; }
+struct Outer { struct Inner { int v; Inner() { v = 4; } };
+               struct D : Inner { D() : Outer::Inner() {} int g() { return v; } }; };
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | 6 ／ 4 |
+| minicc | `[Parse Error] Expected '(' after member name in initializer: expected (, got '::'`（两例都是） |
+
+**根因**：mem-initializer 的成员名只按 `identifier` 解析，遇到 `::` 就报错；
+[class.base.init]/1 允许 mem-initializer-id 是 **class-or-decltype**（含限定名），
+且它既可能指基类（`ns::B`）也可能指成员（`m`）—— 目标裁决在 Sema
+（本仓 `resolveCtorInitTarget`，learn/62 已就位），parser 只需把名字完整吃下。
+
+**为什么不在 B76 里顺手修**：那是 parser 的**语法**缺口，B76 是 Sema 的**名字口径**缺口；
+两件事混改，突变验证分不清是哪条判据在承重（红线 ⑦）。且 parser 改动要连带处理
+"限定名里可能带模板实参"（`Outer::Box<int>`）这个更长的名字形态。
+
+**影响面**：任何在类外/命名空间内用限定名写基类构造的初始化列表；成员初始化
+（`D() : ns::B() {}` 之外还有 `D() : Outer::Inner() {}`）同款。
+
+---
+
+## B78. 多继承 this 调整量算了三遍：thunk 形参是装饰（✅ 已修）
+
+- severity: medium ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`
+  （`[relocate]` 的 `sub.offsetToTop` / 覆写裁定的 `entry.thunkAdjust`）、
+  `src/codegen/codegen.cpp`（`emitVTable` 次表头、`emitThunk`）、docs/learn/70
+
+```cpp
+struct A { int x; A() { x = 1; } virtual int f() { return 10; } };
+struct B { int y; B() { y = 2; } virtual int g() { return 20; } };
+struct D : A, B { D() : A(), B() { y = 7; } int f() { return x + 100; } int g() { return y + 200; } };
+int main() { D d; A* pa = &d; B* pb = &d; return pa->f() + pb->g(); }   // 101 + 207 = 308 → 52
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=52 |
+| minicc（修前 / 修后） | rc=52 / rc=52 —— ★ **行为本来就对**，病灶在"同一量三份实现" |
+
+**根因（三处来源 + 一个摆设）**：
+
+| 位置 | 表达式 | 用途 |
+|---|---|---|
+| Sema 覆写裁定 | `entry.thunkAdjust = -(int)base.offset` | ① 要不要发 thunk ② thunk **标签名** ③ 日志 |
+| CodeGen 次表头 | `.quad -(int)base.offset` | offset-to-top（运行时真正被读的值） |
+| `emitThunk` | `movq -16(%rax), %rcx` 读 `vptr[-2]` | 真正加到 `this` 上的量 |
+| `emitThunk` 形参 `thunkAdjust` | **只进 `emitComment`** | 装饰 |
+
+⇒ 表头与 thunk 靠"两处都写 `-(int)base.offset`"维持一致；一旦某处改了
+（例如将来支持虚继承，`base.offset` 变成运行期量），标签/注释与行为分叉，
+**编译、链接、rc 全部照旧**，只有运行值会错。
+
+**修法**：
+
+- `BaseSubobject` 新增 `offsetToTop`，唯一计算点在 `[relocate]` 阶段
+  （与 `sub.offset = alignTo(...)` 同一行旁边，`offsetToTop = -(int)offset`）；
+- Sema 覆写裁定改读 `base.offsetToTop`；CodeGen 次表头改读 `base.offsetToTop`；
+- `emitThunk` 用形参发射 `addq $thunkAdjust, %rdi`（Itanium §2.4 的 non-virtual thunk：
+  调整量是**编译期常量**），不再读 `vptr[-2]`，去掉一次访存。
+
+**验证**：单测 `ThunkAdjust.*` **4 例**（① thunk 不含 vptr 读取 ② 次表头值 == thunk 立即数
+③ 主表段头为 0 ④ 单继承不发 thunk）+ 集成正例 57（rc=**52**，双对拍 clang；
+★ 覆写函数**读字段**，this 错位必然改值）；突变验证 **3/3** 两侧全红
+（`tools/verify-thunk-adjust-mutations.sh`：m1 符号取反 ⇒ 运行 46；m2 计算点算错 ⇒ 101；
+m3 表头与 thunk **脱钩** ⇒ 101 —— 编译链接全过，只有运行值变）。
+ctest 503 → **508**；集成 191 → **192** 份；既有基线 **4 份有意漂移**
+（thunk 体 3 行变 2 行 + 段布局/符号地址），**rc 与运行输出逐字节不变**。
+
+★ **边界**：虚继承的 thunk（vbase 偏移是运行期量）未支持／协变返回的 thunk 未支持
+（B65 同族）／offset-to-top 槽仍发射但已无 thunk 消费它。
