@@ -185,7 +185,7 @@ ExprPtr ConstantFolder::foldNode(ExprPtr expr) {
         case NodeKind::Var: {
             if (!m_constResolver) return expr;
             auto& v = static_cast<VarExpr&>(*expr);
-            auto cv = m_constResolver(v.name);
+            auto cv = m_constResolver(v.name); // mrd 从等级的常量去解析出来
             if (!cv.has_value()) return expr;
             std::cout << std::format(
                 "  [fold] {} → {} （常量传播：编译期常量表命中）\n",

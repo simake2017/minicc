@@ -277,7 +277,7 @@ ParseScopeTable::lookupInPath(const std::string& path,
         if (n != it->names.end()) return n->second;
         return std::nullopt;   // 找到这一层但没有该名 ⇒ 不外溢
     }
-    auto c = m_contexts.find(path);
+    auto c = m_contexts.find(path); // mrd 这里会使用全路径去寻找了
     if (c != m_contexts.end()) {
         auto n = c->second.find(name);
         if (n != c->second.end()) return n->second;

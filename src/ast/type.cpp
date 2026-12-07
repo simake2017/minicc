@@ -203,8 +203,8 @@ bool Type::canRepresentValue(int64_t v) const {
 std::uint32_t Type::sizeInBytes() const {
     switch (kind) {
         case TypeKind::Array:
-            return elementType ? elementType->sizeInBytes() * arraySize : 0;
-        case TypeKind::Void:   return 0;
+            return elementType ? elementType->sizeInBytes() * arraySize : 0; // 数组类型也是直接平铺在这里
+        case TypeKind::Void:   return 0; // mrd void 类型0 字节
         case TypeKind::Double: return 8;
         case TypeKind::Pointer: return 8;
         case TypeKind::LValueReference: return 8;  // 引用本质是指针，占 8 字节
