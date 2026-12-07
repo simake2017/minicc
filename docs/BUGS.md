@@ -95,6 +95,9 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
 | [B78](#b78-多继承-this-调整量算了三遍thunk-形参是装饰) | `D : A, B` 经 `B*` 调用覆写函数时的 this 调整量 `-16` 在**三处各算一遍**（Sema `thunkAdjust` / 次表头 offset-to-top / thunk 运行期读 `vptr[-2]`），而 `emitThunk` 的形参只进注释 ⇒ 两处一旦漂移，"标签说 16、实际加 -24"编译链接全过、只有运行值变 | `src/sema/semantic_analyzer.cpp`（`[relocate]` 产出 `offsetToTop`）+ `src/codegen/codegen.cpp`（次表头 / `emitThunk`） | 中（潜伏错位，无测试可观测） | ✅ 已修 |
 | [B79](#b79-限定名换算的答案来源不唯一sema-自己拼串-vs-名字表) | 限定名换算的"答案"由 Sema 自己拼字符串猜（两份事实），命名空间限定的**自由函数 / 全局变量**靠 `inferCall` / `inferVar` 各自的兜底扫描才过；换成查名字表后 **9 个既有单测立刻红** —— 证明作用域事实只活在"解析它的那个 Sema"里 | `src/sema/parse_scope.cpp`（`canonical`）+ `src/sema/semantic_analyzer.cpp`（适配器 + `seedNameScopes`） | **大**（判据两份来源；表无自我完备） | ✅ 已修 |
+| [B80](#b80-覆写次基类的虚函数不在主表占槽itanium-例外只看主基类) | `D : A, B` 里 `D::g` 覆写次基类 B 的虚函数 ⇒ Itanium 要求主表也占一槽（直接填 `D::g`），minicc 只进 B 的次表 ⇒ 经 `D*` 的虚调用在主表搜不到槽，**退化成直接调用**：`E : D` 再覆写时 clang rc=231 / minicc rc=**200**（静默错答） | `src/sema/semantic_analyzer.cpp:2512`（新增槽的判定）+ `src/codegen/codegen.cpp:2797`（虚派发只在主表搜） | ★ **大**（静默错答；`_ZTV` 与 clang 少一格） | ⬜ 未修 |
+| [B81](#b81-次表段不随继承传递e--d-时-_ztv1e-里没有-b-段) | `D : A, B` 被 `E : D` 继承后，D 的次表段（B 段）不进入 `_ZTV1E`，E 的 `classLayout.bases` 只有 D ⇒ `B* pb = &e; pb->h()` 派发到 `D::h`：clang rc=231 / minicc rc=**200**；E 用隐式构造时叠加 B68 ⇒ rc=**139 SIGSEGV** | `src/sema/semantic_analyzer.cpp`（继承循环只承接主基类的 `vtableEntries`）+ CodeGen 次 vptr 安装 | ★ **大**（静默错答 + SIGSEGV） | ⬜ 未修 |
+| [B82](#b82-空字段派生类的-totalsize-被拍成-8基类子对象那根-vptr-写到分配外) | `struct D : A, B {}`（自身无字段、两个多态基类）⇒ `computeClassLayout` 的「无字段 ⇒ 8」捷径命中，`Total size: 8 bytes`（clang `sizeof(D)`=**16**）⇒ 构造期写 B 子对象的 vptr 在 +8，**越出分配范围 8 字节** | `src/sema/semantic_analyzer.cpp:2680`（`if (decl->fields.empty() && hasVTable) totalSize = 8;`） | ★ **大**（静默踩内存：栈越界 / `new` 堆越界） | ⬜ 未修 |
 | [B76](#b76-相对限定名的命名空间链不外溯基类与表达式两域) | `namespace a{namespace b{struct D:b::C{};}}` ⇒ clang rc=8 / minicc `Base class 'b::C' not found`；`outer` 内 `inner::Q::sv` ⇒ clang rc=25 / minicc `Undefined variable`：换算只拼当前命名空间整串，不外溯；且表达式域根本没接换算（扁平键 + 三个限定者使用点） | `src/sema/semantic_analyzer.cpp`（`canonicalQualifiedName` + `inferVar` 符号表两段查） | **大**（合法程序被拒；命名空间内相对写法几乎全灭） | ✅ 已修 |
 | [B77](#b77-初始化列表不认限定的构造函数名parser-层) | `struct D : B { D() : ns::B() {} };` ⇒ clang 通过 / minicc `[Parse Error] Expected '(' after member name in initializer`：mem-initializer 只接受裸名，`ns::B` / `Outer::Inner` 这类限定构造名在 parser 就断 | `src/parse/parser.cpp`（parseCtorInitializer 的成员名解析） | 中（合法程序被拒；构造名限定写法常见） | ⬜ 未修 |
 | [B75](#b75-基类名的第三种口径源码写法--登记名) | `struct Outer{struct Inner{};struct D:Inner{};}` / `namespace ns{struct D:B{};}` / `namespace outer{struct D:inner::B{};}` ⇒ 全部 `Base class 'X' not found`：`baseClassNames` 存**源码写法**，而类型表/基类链/类图/CodeGen 八个消费点全按**登记名**读 | `src/sema/semantic_analyzer.cpp`（新增 `canonicalBaseName` + `processClassDecl` 继承循环写回 AST） | **大**（四类合法程序被拒收；命名空间内继承几乎全灭） | ✅ 已修 |
@@ -4915,3 +4918,140 @@ ctest 508 → **518**；集成 192 → **194** 份；既有基线**只有两处�
 种子里只有"引入作用域的名字"（别名、枚举项、成员名不进表 —— 它们不是限定名的限定者）／
 基类名仍无独立 `location`（诊断锚类声明起点）／命名空间内的**裸名**调用自由函数
 （`inner` 里写 `helper()`）仍不可见 —— 那是 B37 的旧账，与本条无关。
+
+## B80. 覆写次基类的虚函数不在主表占槽（Itanium 例外只看主基类）（open）
+
+- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2512`（新增主表槽的判定）、`src/codegen/codegen.cpp:2797`（虚派发只在主表搜）、docs/BUGS.md B75/B78
+
+**登记**：2026-12-07 实测，未修
+
+**最小复现**：
+
+```cpp
+struct A { virtual int f() { return 10; } };
+struct B { virtual int g() { return 20; } };
+struct D : A, B { int g() { return 200; } };     // g 覆写的是【次基类】B 的虚函数
+struct E : D    { int g() { return 999; } };
+int main() { E e; D* pd = &e; return pd->g(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=**231**（派发到 `E::g`） |
+| minicc | rc=**200**（派发到 `D::g`，**静默错答**） |
+
+**规范依据**（`clang/lib/AST/VTableBuilder.cpp:1442` 逐字引 Itanium C++ ABI 2.5.2）：
+
+```text
+There is an entry for any virtual function declared in a class,
+whether it is a new function or overrides a base class function,
+unless it overrides a function from the primary base, and conversion
+between their return types does not require an adjustment.
+```
+
+⇒ 例外只覆盖**主基类**。覆写**次基类**的虚函数必须在主表新增一槽（直接填本类实现，
+不是 thunk），**同时**在该次基类的次表段里填 thunk。
+
+**实测差异**（`D : A, B`，`D` 覆写 `f`（主基类）与 `g`（次基类），`minicc -S` 与 `clang -S` 逐条对照）：
+
+```asm
+_ZTV1D（minicc，48 字节）            _ZTV1D（clang，56 字节）
+  .quad 0                              .quad 0            # offset-to-top
+  .quad _ZTI1D                         .quad _ZTI1D       # class info
+  .quad D_f                            .quad _ZN1D1fEv    # 覆写主基类 ⇒ 复用原槽
+  ——（缺一格）——                        .quad _ZN1D1gEv    # ★ 覆写次基类 ⇒ 主表也要一格
+  .quad -8                             .quad -8           # 次段 offset-to-top
+  .quad _ZTI1D                         .quad _ZTI1D       # 次段 class info
+  .quad D_g_thunk8                     .quad _ZThn8_N1D1gEv
+```
+
+**根因**：
+
+| 位置 | 现状 |
+|---|---|
+| `src/sema/semantic_analyzer.cpp:2512` | `if (!overriddenInPrimary && !overriddenInSecondary)` 才追加主表槽 ⇒ 「覆写了次基类」被当成「已有槽、不必新增」 |
+| `src/codegen/codegen.cpp:2797` | 虚派发判定只在 `classLayout.vtableEntries`（**主表**）里搜槽；搜不到 ⇒ 落到「普通方法调用」分支 ⇒ 直接调用 |
+
+**影响面**：★ 静默错答（要再派生一层才显形：静态类型恰为 `D` 时直接调用碰巧对，`E` 覆写后才错）；
+`_ZTV` 与 clang 少一格，construction vtable / 动态转换对齐无从谈起。
+
+**修法方向**：`overriddenInSecondary` 不再阻止主表新增 —— 主表追加一槽指向本类实现，
+次表照旧填 thunk；槽序 = 声明顺序、排在继承槽之后。
+
+## B81. 次表段不随继承传递：`E : D` 时 `_ZTV1E` 里没有 B 段（open）
+
+- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2088`（继承循环仅承接主基类 `vtableEntries`）、`src/codegen/codegen.cpp`（次 vptr 安装）、docs/BUGS.md B68/B80
+
+**登记**：2026-12-07 实测，未修
+
+**最小复现**：
+
+```cpp
+struct A { int x; A(){x=1;} virtual int f(){return 10;} };
+struct B { int y; B(){y=2;} virtual int h(){return 20;} };
+struct D : A, B { D() : A(), B() {} int h(){ return 200; } };
+struct E : D    { E() : D() {}     int h(){ return 999; } };
+int main() { E e; B* pb = &e; return pb->h(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=**231**（派发到 `E::h`） |
+| minicc（E 显式构造） | rc=**200**（派发到 `D::h`，**静默错答**） |
+| minicc（E 用隐式构造 `struct E : D { int h(){return 999;} };`） | rc=**139 SIGSEGV**（叠加 B68：合成构造不调 D 的构造 ⇒ B 子对象那根 vptr 从未安装） |
+
+**根因**：继承循环（`src/sema/semantic_analyzer.cpp:2088` 附近）只把**主基类**的
+`vtableEntries` 承接进本类主表；主基类自己的 `classLayout.bases`（含 B 的次表段）
+**没有递归承接** ⇒
+
+- E 的 `classLayout.bases` 只有 D（`isPrimary`），`_ZTV1E` 里根本没有 B 段；
+- E 的构造只装主 vptr，B 子对象那根 vptr 仍指向 `_ZTV1D` 的次段（D 为 B 发的 thunk ⇒ `D::h`）；
+- `E::h` 在 E 里既不是主表槽也不是次表槽，成了「孤儿声明」。
+
+**影响面**：★ 静默错答 + SIGSEGV；任何**两级以上、且中间层带次基类**的继承都会中招
+（本仓既有多继承用例都只用一层指针，零覆盖）。
+
+**修法方向**：把主基类的 `bases` 递归承接进派生类，次表段按派生类自己的槽序重新发
+（未覆写项直接引用基类函数、覆写项发新 thunk）；构造期按承接后的 `bases` 重装每根次 vptr。
+
+## B82. 空字段派生类的 totalSize 被拍成 8：基类子对象那根 vptr 写到分配外（open）
+
+- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2680`（`fields.empty() && hasVTable` 捷径）、`src/codegen/codegen.cpp:1466`/`:1834`（按 `totalSize` 分配）、docs/BUGS.md B11
+
+**登记**：2026-12-07 实测，未修
+
+**最小复现**：
+
+```cpp
+struct A { virtual int f() { return 1; } };
+struct B { virtual int g() { return 2; } };
+struct D : A, B { int f(){return 3;} int g(){return 4;} };   // 自身一个字段都没有
+int main() { D d; A* pa = &d; B* pb = &d; return pa->f() + pb->g(); }
+```
+
+| 观测 | clang++-18 | minicc |
+|---|---|---|
+| `sizeof(D)` | **16** | 布局日志 `Total size: 8 bytes` |
+| B 子对象偏移 | 8 | 8（构造期照样往 +8 写次 vptr） |
+| 运行 | rc=7 | rc=7（**碰巧**对：越界写落在相邻未用栈槽） |
+
+**根因**：`src/sema/semantic_analyzer.cpp:2680`
+
+```cpp
+if (decl->fields.empty() && hasVTable) {
+    classType->classLayout.totalSize = 8;   // 本意：「只有虚函数、没有字段」的类只占一根 vptr
+}
+```
+
+判据缺一维：**本类有没有基类子对象**。`D : A, B` 自身无字段，但两个基类子对象各带一根
+vptr ⇒ 正确尺寸 16。局部对象按 `totalSize` 分配（`codegen.cpp:1466`），于是少分 8 字节。
+
+**影响面**：★ 静默踩内存 —— 栈对象写越界 8 字节（本例）；`new D` 走 `totalSize` 分配时
+是**堆越界**（`codegen.cpp:1834`）。
+
+**修法方向**：捷径判据改成「无字段**且**无基类子对象」（或直接删掉捷径，
+让 `[relocate]` 之后的 `currentFieldOffset` 自然得出 8）。
+
+> ★ 三条都是 2026-12-07 由「vtable 里 offset-to-top → class info → entry 的顺序对不对」
+> 这一个问题顺藤查出来的：B80 是**主表缺格**，B81 是**次表不继承**，B82 是**对象尺寸**。
+> 三者根因各自独立、可分批修；`B81` 可观测性最差（要三级继承），`B82` 最危险（静默越界）。
