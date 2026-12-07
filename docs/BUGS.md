@@ -73,7 +73,7 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B47](#b47-类模板里的嵌套类不支持蓝图不克隆成员合法程序被拒) | 类模板实例化只搬"顶层四样"（字段/方法/别名/static），**嵌套类没克隆** ⇒ `Box<int>::Inner` 报 no type named 'Inner'（合法程序被拒） | `src/sema/template_instantiation.cpp` 实例化步骤 5.8 + `src/sema/semantic_analyzer.cpp` forEachClassMethod | 中（合法程序被拒；连带链接期 undefined reference） | ✅ 已修 |
 | [B48](#b48-成员赋值右值求值踩掉对象地址写字段写到了错的地址静默算错) | 成员赋值把对象地址暂存 `%rcx`，**右值求值会踩 %rcx** ⇒ `movl %eax,0(%rcx)` 写到错的地址（`s.v = s.v + 4` ⇒ SIGSEGV） | `src/codegen/codegen.cpp` `visit(AssignStmt)` 成员分支 | 中（段错误；rc 恰是合法地址时静默踩内存） | ✅ 已修 |
 | [B49](#b49-按值返回类对象初始化式被丢弃对象退化成默认构造静默算错) | `S x = f();` 的初始化式被丢弃 ⇒ 对象按默认构造生成 ⇒ `x.v` 恒 0（clang 7 / minicc 0） | `src/sema/semantic_analyzer.cpp` 变量声明处理 + `src/codegen/codegen.cpp` sret 形态 | **大**（类对象按值返回全族；静默算错） | ✅ 已修 |
-| [B50](#b50-全局类对象存储只按-8-字节分配--类值的地址约定未在全局路径生效段错误未修) | 全局类对象按 `.quad 0` 只分 8 字节 + 全局路径按标量加载（拿到字段值而非地址）⇒ `g.v = 11` SIGSEGV | `src/codegen/codegen.cpp` 全局变量发射 + `visit(VarExpr)` | **大**（`g.v = 11` 这种基本写法就崩） | ⬜ 未修 |
+| [B50](#b50-全局类对象存储只按-8-字节分配--类值的地址约定未在全局路径生效段错误未修) | 全局类对象完整存储与表达式取址（历史根因：固定 8 字节 + 按标量加载） | `src/codegen/codegen.cpp` 全局变量发射 + `visit(VarExpr)` | **大**（段错误 / 静默越界） | ✅ 已修（learn/72） |
 | [B51](#b51-模板id成员-语句被无声明符声明分支整个吞掉-静默接受非法程序未修) | `模板id::成员;` 只查"有模板 id 语法"不查链尾名字种类 ⇒ 静态成员语句被 EmptyStmt 吞、`Box<int>::typo;` **静默接受**（clang 报 no member named） | `src/parse/parser.cpp` B16 分支（~2427） | 中（静默接受非法程序；表达式被吞） | ⬜ 未修 |
 | [B52](#b52-macos-本机端到端验证被堵apple-as-拒收汇编注释里的全角标点未修) | Apple as（clang-1700）拒收汇编注释的全角标点 ⇒ macOS 端到端必败；ctest 全单元测试不经过 as 所以一直绿 | `src/driver/main.cpp` 汇编步骤 | 低（只影响 macOS 本机验证） | ⬜ 未修 |
 | [B53](#b53-非静态数据成员的类内初始化式nsdmi未实现int-x--5-类内被拒未修) | NSDMI（`int x = 5;` 类内成员默认值，[class.mem]）未实现 ⇒ 拒收合法程序；clang Parser.h 自身 19 处使用、llvm 千行级 | `src/parse/parser.cpp` 类体字段分支 | 中（拒收合法程序；修法三件套机制现成） | ⬜ 未修 |
@@ -3634,7 +3634,12 @@ int main() { S x = f(); return x.v; }   // ★ clang rc=7；修前 minicc rc=0
 
 ## B50. 全局类对象：存储只按 8 字节分配 + 类值的地址约定未在全局路径生效（★ 段错误，未修）
 
-- severity: high ｜ status: open ｜ related: src/codegen/codegen.cpp, docs/learn/57 §7
+- severity: high ｜ status: fixed ｜ related: src/codegen/codegen.cpp, docs/learn/57 §7, docs/learn/72-global-class-storage.md
+
+**修复记录（2026-12-07）**：全局类对象按 Sema 完整布局发射 `.zero`，全局类表达式产生地址。
+6 个单测、3 个集成（与 clang 对拍 rc=37/43/47）；双侧突变 2/2：尺寸退化破坏 guard 得 102，
+地址退化触发 SIGSEGV。ctest 524/524；全局动态初始化/析构、显式初始化式与全局引用变量不在本批。
+下文保留修前现象与根因作为历史证据。
 
 **现象**
 

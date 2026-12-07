@@ -98,6 +98,7 @@ add_executable(unit_tests
     tests/unit/test_nested_class_in_template.cpp
     tests/unit/test_vtable_handle.cpp
     tests/unit/test_sret_return.cpp
+    tests/unit/test_global_class.cpp
     tests/unit/test_member_assign_clobber.cpp
     tests/unit/test_member_template_params.cpp
     tests/unit/test_ref_alias.cpp

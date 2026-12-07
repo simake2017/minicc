@@ -222,6 +222,11 @@ std::string CodeGen::generate(
                     emitData(std::format("    .zero {}              # 全局数组零初始化 ({} 字节)",
                                          asz, asz));
                     m_arrayGlobals.insert(gvar->name);
+                } else if (auto type = bareClassType(gvar->declaredType);
+                           type && type->isClass()) {
+                    const auto& layout = classTypes.at(type->name)->classLayout;
+                    emitData(std::format("    .zero {}              # 全局类对象零初始化（完整布局）",
+                                         layout.totalSize));
                 } else if (gvar->initializer &&
                     gvar->initializer->kind == NodeKind::IntLiteral) {
                     auto lit = std::static_pointer_cast<IntLiteralExpr>(gvar->initializer);
@@ -2491,6 +2496,13 @@ void CodeGen::visit(VarExpr& expr) {
     // 全局数组：decay 为首元素地址
     if (m_arrayGlobals.count(expr.name)) {
         emit(std::format("leaq {}(%rip), %rax    # 全局数组 {} decay 为首元素地址（RIP 相对寻址）",
+            asmSymbol(expr.name), expr.name));
+        return;
+    }
+
+    // 全局类值同样以地址表示，否则首字段会被成员访问误当成指针。
+    if (auto type = bareClassType(expr.resolvedType); type && type->isClass()) {
+        emit(std::format("leaq {}(%rip), %rax    # 类对象地址 &{}（全局）",
             asmSymbol(expr.name), expr.name));
         return;
     }
