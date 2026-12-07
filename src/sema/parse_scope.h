@@ -62,6 +62,16 @@ public:
     // 支持多段限定名："N::A::B"。
     unsigned classifyQualified(const std::string& qualified) const;
 
+    // 把一个名字解析成【登记写法】（全限定名）；解析不出来返回空串。
+    // 这是 classifyQualified 的"给答案版"：分类只回答"它是什么"，本函数回答
+    // "它的全名怎么写"—— 名字解析的答案就是它落到的那层作用域路径 + 末段。
+    // startPath 是【源码当前位置】的路径（类登记名或命名空间名，如 "outer::D"），
+    // 首段按 [basic.lookup.unqual]/7 由内向外在这条链上找，命中即停（内层遮蔽外层）；
+    // 后续各段只在前一段落到的那层里找（[basic.lookup.qual]/1，不外溢）。
+    // 例（startPath = "outer::D"）："Inner" ⇒ "outer::Inner 不存在" ⇒ 空；
+    //   "inner::helper" ⇒ "outer::inner::helper"；"Q" ⇒ "outer::inner::Q"（若在 D 里可见）。
+    std::string canonical(const std::string& spelled, const std::string& startPath) const;
+
     // 声明过吗（任意种类）—— 对应 clang 的 "NotFound" 分支。
     bool isDeclared(const std::string& name) const;
 

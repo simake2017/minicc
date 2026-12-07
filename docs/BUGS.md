@@ -94,6 +94,7 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B71](#b71-成员名在类外可裸用诊断退化到链接期) | `struct A{int f();}; int main(){int x = f;}` ⇒ clang `use of undeclared identifier 'f'` / minicc Sema 静默通过、落到 `[LINK ERROR]`：`inferVar` 的函数名兜底直接取裸名键的返回类型 | `src/sema/semantic_analyzer.cpp:3948`（`inferVar` ③） | 中（诊断退化到链接期） | ✅ 已修 |
 | [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
 | [B78](#b78-多继承-this-调整量算了三遍thunk-形参是装饰) | `D : A, B` 经 `B*` 调用覆写函数时的 this 调整量 `-16` 在**三处各算一遍**（Sema `thunkAdjust` / 次表头 offset-to-top / thunk 运行期读 `vptr[-2]`），而 `emitThunk` 的形参只进注释 ⇒ 两处一旦漂移，"标签说 16、实际加 -24"编译链接全过、只有运行值变 | `src/sema/semantic_analyzer.cpp`（`[relocate]` 产出 `offsetToTop`）+ `src/codegen/codegen.cpp`（次表头 / `emitThunk`） | 中（潜伏错位，无测试可观测） | ✅ 已修 |
+| [B79](#b79-限定名换算的答案来源不唯一sema-自己拼串-vs-名字表) | 限定名换算的"答案"由 Sema 自己拼字符串猜（两份事实），命名空间限定的**自由函数 / 全局变量**靠 `inferCall` / `inferVar` 各自的兜底扫描才过；换成查名字表后 **9 个既有单测立刻红** —— 证明作用域事实只活在"解析它的那个 Sema"里 | `src/sema/parse_scope.cpp`（`canonical`）+ `src/sema/semantic_analyzer.cpp`（适配器 + `seedNameScopes`） | **大**（判据两份来源；表无自我完备） | ✅ 已修 |
 | [B76](#b76-相对限定名的命名空间链不外溯基类与表达式两域) | `namespace a{namespace b{struct D:b::C{};}}` ⇒ clang rc=8 / minicc `Base class 'b::C' not found`；`outer` 内 `inner::Q::sv` ⇒ clang rc=25 / minicc `Undefined variable`：换算只拼当前命名空间整串，不外溯；且表达式域根本没接换算（扁平键 + 三个限定者使用点） | `src/sema/semantic_analyzer.cpp`（`canonicalQualifiedName` + `inferVar` 符号表两段查） | **大**（合法程序被拒；命名空间内相对写法几乎全灭） | ✅ 已修 |
 | [B77](#b77-初始化列表不认限定的构造函数名parser-层) | `struct D : B { D() : ns::B() {} };` ⇒ clang 通过 / minicc `[Parse Error] Expected '(' after member name in initializer`：mem-initializer 只接受裸名，`ns::B` / `Outer::Inner` 这类限定构造名在 parser 就断 | `src/parse/parser.cpp`（parseCtorInitializer 的成员名解析） | 中（合法程序被拒；构造名限定写法常见） | ⬜ 未修 |
 | [B75](#b75-基类名的第三种口径源码写法--登记名) | `struct Outer{struct Inner{};struct D:Inner{};}` / `namespace ns{struct D:B{};}` / `namespace outer{struct D:inner::B{};}` ⇒ 全部 `Base class 'X' not found`：`baseClassNames` 存**源码写法**，而类型表/基类链/类图/CodeGen 八个消费点全按**登记名**读 | `src/sema/semantic_analyzer.cpp`（新增 `canonicalBaseName` + `processClassDecl` 继承循环写回 AST） | **大**（四类合法程序被拒收；命名空间内继承几乎全灭） | ✅ 已修 |
@@ -4848,3 +4849,69 @@ ctest 503 → **508**；集成 191 → **192** 份；既有基线 **4 份有意�
 
 ★ **边界**：虚继承的 thunk（vbase 偏移是运行期量）未支持／协变返回的 thunk 未支持
 （B65 同族）／offset-to-top 槽仍发射但已无 thunk 消费它。
+
+---
+
+## B79. 限定名换算的答案来源不唯一：Sema 自己拼串 vs 名字表（✅ 已修）
+
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/parse_scope.cpp`
+  （`ParseScopeTable::canonical`）、`src/sema/semantic_analyzer.cpp`
+  （`canonicalQualifiedName` 适配器 + `seedNameScopes`）、docs/learn/71
+
+```cpp
+namespace outer {
+    namespace inner {
+        int gv = 5;
+        int helper() { return 4; }
+    }
+    int use() { return inner::helper() * 2 + inner::gv; }   // 13
+}
+int main() { return outer::use(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=13 |
+| minicc（修前，driver 路径） | rc=13 —— ★ **能跑对，但不是靠这条判据** |
+
+**根因（三层）**：
+
+1. **判据在"猜字符串"而不是查表**：`canonicalQualifiedName` 的两步
+   （B75 的 `registeredClassName`、B76 的 `m_currentNamespace` 逐级外溯）
+   都是在 Sema 里用字符串前缀猜作用域，而 `ParseScopeTable` 里**已经**有
+   "名字 → 作用域路径"这件事（`NameInfo::scopePath`）—— 同一份事实两份来源。
+2. **命名空间限定的自由函数 / 全局变量靠另一条兜底**：`inferCall` 的限定分解
+   与 `inferVar` 的符号表兜底各自扫命名空间前缀才勉强过 ⇒ 同一个问题三处实现，
+   而且这些路径不吃名字表，`inner::helper()` 的正确性没有判据钉住。
+3. **作用域事实只在"解析它的那个 Sema"里**：单测 `Parser parser(...)`（自带 Sema）
+   之后另起 `SemanticAnalyzer sema` 分析 ⇒ 表里一片空白。把判据换成查表后，
+   **9 个既有单测立刻红**（`b::C` / `inner::Q::sv` / 嵌套类基类全灭）——
+   这就是"两份事实"的体检报告：driver 靠"同一个 Sema 恰好一路走到黑"才对。
+
+**修法**：
+
+- `ParseScopeTable::canonical(spelled, startPath)`：名字解析的**答案**（登记名）由表给，
+  与 `classifyQualified`（答"它是什么"）同一套 `lookupInPath`，首段由内向外
+  （[basic.lookup.unqual]/7）、后续段不外溢（[basic.lookup.qual]/1）、末段必须在
+  最终那层里**存在**（否则返回空串，交调用方保留源码拼写）；
+- `canonicalQualifiedName` 退化成适配器（起点层 = 当前类 / 当前命名空间，失败保留拼写）；
+  `registeredClassName` 整段删除 —— 判据只剩一份；
+- `seedNameScopes`：`analyze()` 开头从 **AST** 把"引入作用域的名字"（命名空间 / 类 /
+  嵌套类）重灌进表 ⇒ 答案只取决于 AST，与"谁解析的"无关
+  （对应 clang 的 DeclContext 由 Sema 持久持有，不从 Scope 节点反推）；
+- 切段按**整对** `"::"`（单个 `':'` 不切）：早期逐字符切会把 `b::C` 切成
+  `["b","","C"]`，中间空段当限定者 ⇒ 带段相对名全灭。
+
+**验证**：单测 `ParseScopeCanonical.*` **6 例**（双冒号切段 / 首段外溯 / 内层遮蔽 /
+后续段不外溢 / 前导 `::` 只查全局 / 存在性守卫）+ `CanonicalScopeSource.*` **3 例**
+（命名空间限定的自由函数、全局变量、类内方法的起点层）+ 集成正例 58（rc=**22**，双对拍
+clang）/ 负例 59（rc=1，诊断保留源码拼写 `inner::NoSuch`）；突变验证 **4/4** 两侧全红
+（`tools/verify-base-class-canon-mutations.sh`：m1 适配器恒等 / m2 首段不外溯 /
+m3 存在性守卫退场 / m4 切段退化）。
+ctest 508 → **518**；集成 192 → **194** 份；既有基线**只有两处有意漂移**
+（`[call] 限定名 …（可见名 ≠ 登记名）` 的措辞，32 / 58 两例），其余**逐字节零漂移**。
+
+★ **边界**：using 指令 / inline namespace / 别名命名空间不进表／类模板名键口径未纳入／
+种子里只有"引入作用域的名字"（别名、枚举项、成员名不进表 —— 它们不是限定名的限定者）／
+基类名仍无独立 `location`（诊断锚类声明起点）／命名空间内的**裸名**调用自由函数
+（`inner` 里写 `helper()`）仍不可见 —— 那是 B37 的旧账，与本条无关。

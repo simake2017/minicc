@@ -468,33 +468,16 @@ private:
         bool isSelfClass = false;    // 命中的是【类自身的名字】（[basic.scope.class]/2.1）
     };
     VisibleType lookupVisibleType(const std::string& name);
-    // ── 限定名口径换算：源码拼写 → 登记名（类声明表的键）──
-    // 定位：源码里能写的限定名是【可见名】（`C`、`B::C`），本仓类声明表 / 方法表 /
-    //   符号表用的键是【登记名】（`A::B::C`）——两者只在嵌套类处不等。
-    // 源码锚点：ast/type.h:unqualifiedName 是这个换算的【反方向】（登记名 → 裸名，
-    //   learn/62）；本例与它互逆，就是 [basic.lookup.qual]/1 的"限定者先当类型名解析"。
-    // 动机：内核（m_classDecls / resolveQualifiedField / findStaticDataMember）统一吃
-    //   登记名 —— 这个口径是对的，别动内核；缺的只是调用方那一次翻译。四个使用点
-    //   （inferVar / inferMember / inferCall 的限定分支）共用本函数，避免各写一遍漂移。
-    // demo：registeredClassName("C") 在 A::B::C 类内 ⇒ "A::B::C"；
-    //   ("B::C") ⇒ "A::B::C"；(具体类名) ⇒ 原样；(不可见) ⇒ 原样（交调用方走兜底路）。
-    std::string registeredClassName(const std::string& qualifier);
     // ── 限定名口径换算（全仓唯一入口）：源码拼写 → 登记名 ──
-    // 定位：上面 registeredClassName 只答"首段是类"的限定名；首段是【命名空间】时
-    //   它必然落空（命名空间在符号表里没有条目，只是 m_currentNamespace 字符串），
-    //   而源码允许写相对写法 —— 本函数在它之上补「命名空间链逐级外溯」。
-    // 源码锚点：[basic.lookup.unqual]/7 的查找顺序：类作用域（含基类）→ 当前命名空间
-    //   → 逐级外层命名空间 → 全局。登记名由 processNamespaceDecl:1644 /
-    //   processClassDecl:1966 拼出，本函数就是按同一顺序把相对写法补成它。
-    // 动机：① 补全必须逐级外溯 —— a::b 内写 `b::C` 只拼当前整串会得到 a::b::b::C，
-    //   正确答案 a::b::C 在【再外一层】；② 表达式域与继承域共用同一份判据，
-    //   各写一遍就必然漂移（learn/67 的教训）。
-    // demo（当前命名空间 → 源码写法 ⇒ 结果）：
-    //   outer → `inner::B`     ⇒ `outer::inner::B`（当前那档命中）
-    //   a::b  → `b::C`         ⇒ `a::b::C`（当前档拼成 a::b::b::C ✗，外溯到 a ✔）
-    //   ns    → `B`            ⇒ `ns::B`（第一步 registeredClassName 就命中）
-    //   全局  → `ns::B`        ⇒ `ns::B`（等于登记名，原样 —— 零漂移那条路）
-    //   任意  → `NoSuch::Q`    ⇒ 原样（三档都不中，交调用方报 not found）
+    // 定位：本函数只是适配器 —— 判据在 ParseScopeTable::canonical（parse_scope）。
+    //   名字表里既有命名空间（ScopeBit::Namespace + 路径）也有类（同名同路径），
+    //   所以"首段是命名空间还是类"不需要在这里分辨（早先两版都在这里各写一份）。
+    // 源码锚点：[basic.lookup.unqual]/7 + [basic.lookup.qual]/1；
+    //   登记名由 processNamespaceDecl（:1644）与 processClassDecl（:1966）拼出。
+    // 动机：表达式域与继承域共用同一份判据；各写一遍必然漂移（learn/67 的教训），
+    //   而"自己拼串猜"覆盖不了命名空间限定的自由函数/全局变量（learn/71）。
+    // demo（outer 内）：`inner::helper` ⇒ outer::inner::helper；`inner::Q` ⇒
+    //   outer::inner::Q；`ns::B` ⇒ 原样（已是登记名）；`NoSuch::Q` ⇒ 原样（交调用方报错）。
     std::string canonicalQualifiedName(const std::string& spelled);
     // ── 基类名口径换算：继承域对 canonicalQualifiedName 的薄封装 ──
     // 定位：`struct D : Base` 里的 `Base` 是【声明写法】，而类型表 / 基类链 BFS /
@@ -502,8 +485,21 @@ private:
     // 源码锚点：[class.derived]/1（基类子句按类型名解析，遵循 [basic.lookup.unqual]/7）。
     // 动机：换算必须【写回 AST】（8 个消费点各换一次必然漂移），且只在
     //   processClassDecl 的继承循环里做一次；这个按域命名的入口只为调用点可读。
-    // demo：同 canonicalQualifiedName；典型四形态见 docs/learn/68 §0 的能力清单。
+    // demo：同 canonicalQualifiedName；四形态清单见 docs/learn/68 §0。
     std::string canonicalBaseName(const std::string& spelled);
+
+    // ── 名字作用域的自我完备：分析前把作用域名字从 AST 重灌一遍 ──
+    // 定位：ParseScopeTable 里的命名空间 / 类名字本来由 Parser 在解析时登记
+    //   （parser.cpp:47 起的 classifyParseQualified 一族），但 analyze() 完全可能
+    //   跑在一个【没有参与该次解析】的 Sema 上 —— 单测就是 `Parser parser(...)`
+    //   之后另起一个 SemanticAnalyzer 来 analyze，那时表里一片空白，canonical 全落空。
+    // 判据：作用域名字的唯一来源是 AST。分析期从 AST 重灌一遍，结果就与"谁解析的"无关
+    //   （对应 clang 的 DeclContext 由 Sema 持久持有，不从 Scope 节点反推）。
+    // 与解析期登记的关系：同一份事实的第二次登记，openScope 是位并集 ⇒ 不改变查找结果。
+    // 边界：只登记【引入作用域】的名字（命名空间 / 类 / 嵌套类）；
+    //   别名与枚举项不是作用域名字，不进这张表。
+    void seedNameScopes(const std::vector<DeclPtr>& decls);
+    void seedClassScope(const ClassDeclPtr& cls);
     // 这个名字声明过吗（任意 kind：变量/函数/类型）——裸名声明裁决的第二问。
     bool isNameDeclared(const std::string& name);
     // 这个名字是【可见的模板名】吗（类模板 / 别名模板蓝图）——

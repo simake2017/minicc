@@ -211,39 +211,48 @@ SIGSEGV**（`this` 从未被传）；**B71** 类外裸用成员名 ⇒ 诊断退
 ★ **边界**：类内裸调用只查"当前类 + 基类链"（外层命名空间的隐藏规则未覆盖）／
 `using Base::f;` 拉入的名字仍不支持／成员函数地址 `&A::f` 未支持／改写出的 `this` 恒为 `T*`（无 cv）。
 
-✅ **构造函数身份收口已完成（BUGS.md B69，docs/learn/65）** ——
-★ 起点是用户指着 `semantic_analyzer.cpp:2221` 问的那句「**parser 的时候并没有设置
-这个 kind 是构造吧？**」—— 核实：kind **不归 parser 管**，它写在 `ConstructorDecl()`
-的构造函数里（`include/ast.h:707`），全仓**七处造点**（parser 2 / 合成 3 / 克隆 2）类型全对。
-再往下问"那 `name == ownName` 兜底是不是死的"，两条实测合起来才定案：
-① 只留 kind ⇒ ctest 全绿 + 179 份日志**逐字节零漂移**（合法路径上它确实不承重）；
-② 但 `struct T { int T(); };`（clang 拒收 `constructor cannot have a return type`）
-从 rc=1 变 **rc=0 静默通过** ⇒ 那句兜底**不是多余，是唯一在拦非法形态的东西**，
-只是拦在链接期（`[LINK ERROR] T::T 未定义`）。
-⇒ 修法不是删兜底，而是**把判据搬到能看见返回类型的那一层**：
-`parseFunctionDecl` 在「返回类型已吃下 + 名字 == 类裸名」时报 clang 原文案
-（合法构造 `A() {}` 走 `parseConstructorDecl`，到不了这里）；兜底随之自然退场。
-测试 tests/unit/test_ctor_return_type.cpp（`CtorDecl.*` 3 例：拒收 / 不误伤 /
-★ 合成判据只看 kind —— 数**默认构造**而非全部构造，拷贝/移动构造也是 `ConstructorDecl`）
-+ 集成负例 45（rc=1，21:9 与文案双对拍 clang）；突变验证 **2/2** 两侧全红
-（`tools/verify-ctor-decl-mutations.sh`；★ 集成侧不能只看 rc —— m1 下负例 rc 仍是 1，
-只是变成链接期失败，必须断言诊断含 `[Parse Error]` 与那句文案）。
-全量 ctest 467 → **471**；集成 179 → **180** 份（新增 1 份，其余**逐字节零漂移**）；build 0 警告。
-文档 docs/learn/65 + BUGS.md B69（open → fixed）+ ROADMAP §0.1 批 0-15 ✅ + README 计数器。
+✅ **限定名的答案来自名字表已完成（BUGS.md B79，docs/learn/71）** ——
+★ 起点是用户看完 learn/69 后问的那句「**`semantic_analyzer.cpp:801` 这个方法里面对于
+前面是 ns 的解析成全限定名了吗，怎么看着还是没有**」—— 实测：类与静态成员答得出，
+命名空间限定的**自由函数 / 全局变量**答不出（`inner::helper()` / `inner::gv` 靠
+`inferCall` / `inferVar` 各自的兜底扫描才勉强过 —— 同一问题三处实现）。用户给出方向：
+「**参考 `parser.cpp:47` 这种方式，是不是可以所有的注册方式都能解析？**」
+「**返回规范名，你那种属于不断打补丁的方式，很容易绕来绕去的犯错误**」。
+① **判据搬进表**：`ParseScopeTable::canonical(spelled, startPath)` —— 名字解析的**答案**
+（登记名）由表给，与 `classifyQualified`（答"它是什么"）共用 `lookupInPath`；
+首段由内向外（[basic.lookup.unqual]/7）、后续段不外溢（[basic.lookup.qual]/1）、
+末段必须在最终那层里**存在**（否则空串 ⇒ 调用方保留源码拼写）。
+`canonicalQualifiedName` 退化成适配器（起点层 = 当前类 / 当前命名空间），
+`registeredClassName` **整段删除** —— 两批补丁史（learn/68 的类作用域可见名、
+learn/69 的命名空间链外溯）到此收成一份。
+② **换表后 9 个既有单测立刻红** —— 它们 `Parser parser(...)`（自持 Sema）之后另起
+`SemanticAnalyzer sema` 分析，表里一片空白 ⇒ 暴露第二个病灶：**作用域事实只活在
+"解析它的那个 Sema"里**（driver 恰好一路用同一个 Sema 才对）。修法 `seedNameScopes`：
+`analyze()` 开头从 **AST** 重灌"引入作用域的名字"（命名空间 / 类 / 嵌套类），
+`openScope` 位并集 ⇒ 解析期登记过也不影响；答案只取决于 AST（clang 的 DeclContext 由
+Sema 持久持有，正是同一个意思）。★ 放在 Pass 1 之前 —— 那时 AST 里还是裸名。
+③ **沿途撞出一个真 bug**：切段按单个 `':'` 切，`"b::C"` 被切成 `["b","","C"]`，
+中间空段当限定者 ⇒ 带段相对名全灭（`classifyQualified` 靠 `if (seg.empty()) continue;`
+侥幸躲过，`canonical` 没有）⇒ 改成按**整对** `"::"` 切。
+④ **clang 对照**：`LookupUnqualified` / `LookupQualifiedName`（SemaLookup.cpp）/
+`CXXScopeSpec`（限定名 → `DeclContext*` 链）。★ clang 里"限定者是不是命名空间"不是
+判断题（DeclContext 同形），本仓表里命名空间与类也同形（`NameInfo::scopePath`）⇒ 同一条规则。
+测试 tests/unit/test_parse_scope.cpp 新增 `ParseScopeCanonical.*` **6 例**（双冒号切段 /
+首段外溯 / 内层遮蔽 / 后续段不外溢 / 前导 `::` 只查全局 / 存在性守卫）+
+tests/unit/test_canonical_scope_source.cpp（`CanonicalScopeSource.*` **3 例**：
+命名空间限定的自由函数 / 全局变量 / 类内方法的起点层）+ 集成正例 58（rc=**22**，双对拍
+clang）+ 负例 59（rc=1，诊断保留 `inner::NoSuch`，★ **m3 的集成观测点必须专门造**
+"限定者存在、末段不存在"的形态 —— 旧负例 54/56 走不到造名那一步）。
+突变验证 **4/4** 两侧全红（`tools/verify-base-class-canon-mutations.sh`
+按新判据重写：m1 适配器恒等 / m2 首段不外溯 / m3 存在性守卫退场 / m4 切段退化）。
+全量 ctest 508 → **518**；集成 192 → **194** 份，既有基线**只有两处措辞有意漂移**
+（`（嵌套类的可见名 ≠ 登记名）` → `（可见名 ≠ 登记名）`，32 / 58 两例），其余**逐字节零漂移**；
+build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅ + README 计数器。
+★ **边界**：using 指令 / inline namespace / 别名命名空间不进表／类模板名键口径未纳入／
+种子只灌"引入作用域的名字"（别名、枚举项、成员名不进表）／基类名仍无独立 `location`／
+命名空间内写**裸名**调自由函数仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-
-★ **顺带撞出**：**B68** —— `struct B{int p; B(){p=5;} int getp(){return p;}}; struct D:B{}; D d; d.getp()`
-⇒ clang 5 / minicc **0**（合成 `D::D()` 只建子对象、**不调 `B::B()`**，静默算错）。
-撞见过程：本批集成用例最初用「基类 protected **字段**」当载体 ⇒ minicc 跑 0、clang 跑 5。
-★ 写测试能撞出无关的静默缺陷，这是最近三批里第二次（B66 也是这么撞出来的）。
-
-
-
-
-
-
-
-### 历史批次索引（62 批 → 产物指针）
+### 历史批次索引（63 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -309,6 +318,7 @@ SIGSEGV**（`this` 从未被传）；**B71** 类外裸用成员名 ⇒ 诊断退
 | 60 | 基类名的第三种口径（源码写法 → 登记名，写回 AST；BUGS.md B75，docs/learn/68） | learn/68 ｜ B75 ｜ tests×5 |
 | 61 | 相对限定名的命名空间链外溯（表达式域 + 继承域共用换算；BUGS.md B76，docs/learn/69） | learn/69 ｜ B76/B77 ｜ tests×4 |
 | 62 | 多继承 this 调整量的单一来源（offsetToTop + thunk 立即数；BUGS.md B78，docs/learn/70） | learn/70 ｜ B78 ｜ tests×3 |
+| 63 | 限定名的答案来自名字表（canonical 进表 + seedNameScopes；BUGS.md B79，docs/learn/71） | learn/71 ｜ B79 ｜ tests×4 |
 
 ### 交接状态
 

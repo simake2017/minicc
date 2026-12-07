@@ -263,4 +263,90 @@ TEST(ParseScopeChain, SamePathLayersResolveToInnermostOnly) {
     EXPECT_EQ(t.classifyQualified("f::x"), ScopeBit::Value);      // 块关了：又回来
 }
 
+// ── canonical：相对写法 → 登记名（classifyQualified 的"给答案版"）──────────────
+// ★ 与 classifyQualified 的区别：那个只回答"它是什么"（种类位），这个回答
+//   "它的全名怎么写"（登记名）。四个域（类型名 / 限定者 / 基类名 / 表达式）
+//   共用它，所以每条判据都单独钉一遍。
+
+TEST(ParseScopeCanonical, DoubleColonIsSplitAsOneSeparator) {
+    // ★ 切段按【整对】"::"：单个 ':' 不切。早期实现逐个 ':' 切，`b::C` 被切成
+    //   ["b","","C"]，中间那个空段当限定者去查，必然落空 ⇒ 合法写法被拒收。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "b", ScopeBit::Namespace);
+    t.declare("C", ScopeBit::Type);                            // b::C
+    t.leave();
+    t.openScope(ScopeKind::Class, "D", ScopeBit::Type);        // 全局 D
+    t.leave();
+    EXPECT_EQ(t.canonical("b::C", "D"), "b::C");
+}
+
+TEST(ParseScopeCanonical, FirstSegmentIsSearchedOutward) {
+    // [basic.lookup.unqual]/7：首段由内向外 —— `a::b` 内写 `b::C`，b 是 a 的成员，
+    // 答案 a::b::C 落在【再外一层】，只试当前那一档会得到 a::b::b::C（不存在）。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "a", ScopeBit::Namespace);
+    t.openScope(ScopeKind::Namespace, "b", ScopeBit::Namespace);
+    t.declare("C", ScopeBit::Type);                            // a::b::C
+    t.leave();                                                 // 出 b
+    t.openScope(ScopeKind::Class, "D", ScopeBit::Type);        // a::D
+    t.leave();                                                 // 出 D ⇒ 停在 a::
+    EXPECT_EQ(t.canonical("b::C", "a::D"), "a::b::C");         // 起点是类
+    EXPECT_EQ(t.canonical("b::C", "a"), "a::b::C");            // 起点是命名空间
+}
+
+TEST(ParseScopeCanonical, InnerScopeShadowsOuterForFirstSegment) {
+    // ★ 首段"首命中即停"：内层同名命名空间遮蔽外层同名的那一个。
+    //   Ns::Ns::A 里第一段命中内层 Ns ⇒ A 只看内层那层（外层有 A 也不算）。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "Ns", ScopeBit::Namespace);   // 全局 Ns
+    t.openScope(ScopeKind::Namespace, "Ns", ScopeBit::Namespace);   // Ns 里的 Ns
+    t.declare("A", ScopeBit::Type);                                // 内层有 A
+    t.leave();
+    t.declare("A", ScopeBit::Type);                                // 外层也有 A
+    t.leave();
+    EXPECT_EQ(t.canonical("Ns::A", "Ns"), "Ns::Ns::A");            // 起点内层 ⇒ 内层 A
+    EXPECT_EQ(t.canonical("Ns::A", ""), "Ns::A");                  // 起点全局 ⇒ 外层 A
+}
+
+TEST(ParseScopeCanonical, LaterSegmentsDoNotOverflow) {
+    // [basic.lookup.qual]/1：后续段只在前一段落到的那层里查，查不到就是没有
+    // （不许退到外层或全局找同名的）—— 否则会拼出一个"看起来对"的幻影名字。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "a", ScopeBit::Namespace);
+    t.openScope(ScopeKind::Namespace, "b", ScopeBit::Namespace);
+    t.leave();
+    t.leave();
+    t.declare("C", ScopeBit::Type);                            // 全局 C（不在 a::b 里）
+    EXPECT_EQ(t.canonical("b::C", "a"), "");                   // 不外溢到全局 C
+    EXPECT_EQ(t.canonical("b::NoSuch", "a"), "");              // 也不许拼出 a::b::NoSuch
+}
+
+TEST(ParseScopeCanonical, LeadingGlobalQualifierOnlyLooksAtGlobal) {
+    // 前导 "::" = 全局限定：起点层链压成全局一层，当前位置不再参与。
+    // ★ 对照：同样的写法去掉前导 "::"，首段会命中【近处】的 holder::ns（遮蔽），
+    //   那层里没有 B（且不外溢）⇒ 换不出来。两条一起才说明"起点真的被压成全局"。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "ns", ScopeBit::Namespace);
+    t.declare("B", ScopeBit::Type);                            // 全局 ns::B
+    t.leave();
+    t.openScope(ScopeKind::Namespace, "holder", ScopeBit::Namespace);
+    t.openScope(ScopeKind::Namespace, "ns", ScopeBit::Namespace);
+    t.declare("D", ScopeBit::Type);                            // holder::ns::D（没有 B）
+    t.leave();
+    t.leave();
+    EXPECT_EQ(t.canonical("::ns::B", "holder"), "ns::B");      // 全局限定 ⇒ 全局 ns::B
+    EXPECT_EQ(t.canonical("ns::B", "holder"), "");             // 无前导 ⇒ 内层 ns 遮蔽 ⇒ 换不出来
+}
+
+TEST(ParseScopeCanonical, MissingNameYieldsEmptyNotFabricatedName) {
+    // 存在性守卫：末段在最终那层里必须先存在，否则返回空串让调用方原样保留
+    // 源码拼写（诊断要说用户写的名字，见 docs/learn/68 的 m3 教训）。
+    ParseScopeTable t;
+    t.openScope(ScopeKind::Namespace, "ns", ScopeBit::Namespace);
+    t.leave();
+    EXPECT_EQ(t.canonical("ns::NoSuch", ""), "");
+    EXPECT_EQ(t.canonical("NoSuch::X", ""), "");
+    EXPECT_EQ(t.canonical("NoSuch", ""), "");
+}
+
 }  // namespace

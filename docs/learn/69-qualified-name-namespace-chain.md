@@ -238,3 +238,10 @@ printf 'namespace o { struct D { int g(){ return NoSuch::Q::sv; } }; }\nint main
   ✓ 用户的两次追问把「我以为的不可见」纠正成「表答不了」，也把范围从"改名注释"
   扩成"一档新的外溯 + 表达式域接入"。
 - 同时撞出并另立 **B77**（初始化列表不认限定构造名，parser 域）。
+- 2026-11-29（**后续演进**）：本篇的第二步（`m_currentNamespace` 逐级外溯）已被
+  [learn/71](71-qualified-name-scope-table.md) **整体收编** —— 判据搬进
+  `ParseScopeTable::canonical`，`registeredClassName` 删除，本篇 §3.1 的代码只作历史记录读。
+  本篇的语义结论（逐级外溯、补不出就保留原拼写）**全部保留**，只是答案的来源从
+  "Sema 自己拼串"改成"查名字表"（BUGS.md B79）。★ 改造过程中还发现本篇的一处隐性
+  依赖：那些"能过"的用例其实是靠 driver 一路只用一个 Sema；换成单测的
+  `Parser + 另起 Sema` 构造就会全灭 ⇒ learn/71 补了 `seedNameScopes`。

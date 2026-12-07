@@ -193,6 +193,78 @@ unsigned ParseScopeTable::classifyQualified(const std::string& qualified) const 
     return info ? info->bits : 0;
 }
 
+// 把名字解析成【登记写法】：这是 classifyQualified 的"给答案版"。
+// 定位：本仓的登记名带作用域前缀（命名空间成员 `outer::inner::helper`、
+//   嵌套类 `Outer::Inner`），而源码可以写相对写法（`inner::helper`、`Inner`）。
+//   全仓只有这一处负责"相对写法 → 登记写法"，继承域与表达式域共用，不再各写一份
+//   拼串逻辑。
+// 源码锚点：[basic.lookup.unqual]/7（首段由内向外、内层遮蔽外层）+
+//   [basic.lookup.qual]/1（后续段只在前段落到的作用域里查，不外溢）。
+// 动机：早先在 SemanticAnalyzer 里用"registeredClassName + m_currentNamespace
+//   逐级拼串"猜（BUGS.md B75/B76）—— 只能猜中"类"与"静态成员"两种形态；命名空间
+//   限定的自由函数 / 全局变量在换算这一步落空，只能靠 inferCall / inferVar 各自的
+//   兜底扫描才过，而那条路不吃名字表（BUGS.md B79）。本函数改用表里【已登记】的
+//   名字：命名空间与类在表里同形（NameInfo::scopePath），一条规则通吃。
+// demo（startPath = "outer::D"，命名空间 inner 与类 Q/C 已登记）：
+//   "inner::helper" ⇒ "outer::inner::helper"（候选层 outer::D:: ✗ → outer:: ✓）
+//   "inner::Q"      ⇒ "outer::inner::Q"（同上，末段是类）
+//   "NoSuch::Q"     ⇒ ""（层链都不中 ⇒ 交调用方原样返回并报错）
+//   "::ns::B"       ⇒ 前导 "::" 只从全局层找
+std::string ParseScopeTable::canonical(const std::string& spelled,
+                                       const std::string& startPath) const {
+    if (spelled.empty()) return {};
+
+    // 拆段：'N::A::B' ⇒ ["N","A","B"]；前导 "::" 表示【只从全局找】。
+    // ★ 按 "::" 整对切：单个 ':' 不切（否则 "b::C" 会被切成 ["b","","C"]，
+    //   中间那个空段当限定者用，必然落空）。
+    const bool globalQualified = spelled.rfind("::", 0) == 0;
+    std::vector<std::string> segs;
+    std::string cur;
+    for (char c : spelled) {
+        if (c == ':') {
+            if (!cur.empty()) { segs.push_back(cur); cur.clear(); }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) segs.push_back(cur);
+    if (segs.empty()) return {};
+
+    // 起点层链：startPath 自身 → 逐级外溯 → 全局（""）。路径在表里带尾部 "::"。
+    std::vector<std::string> layers;
+    std::string p = startPath;
+    if (!p.empty() && (p.size() < 2 || p.compare(p.size() - 2, 2, "::") != 0)) p += "::";
+    while (true) {
+        layers.push_back(p);
+        if (p.empty()) break;
+        const std::string trimmed = p.substr(0, p.size() - 2);
+        const auto sep = trimmed.rfind("::");
+        p = (sep == std::string::npos) ? std::string() : trimmed.substr(0, sep + 2);
+    }
+    if (globalQualified) layers.assign(1, std::string());
+
+    // 首段：由内向外找，首命中即停（内层遮蔽外层）。
+    for (const auto& layer : layers) {
+        auto info = lookupInPath(layer, segs.front());
+        if (!info) continue;
+        if (segs.size() == 1) return layer + segs.front();
+        // 后面还有段 ⇒ 首段必须引入作用域（类 / 命名空间），否则无从继续。
+        if (info->scopePath.empty()) return {};
+
+        // 中间段：只在前一段落到的那层里查，且必须继续引入作用域。
+        std::string path = info->scopePath;
+        for (std::size_t i = 1; i + 1 < segs.size(); ++i) {
+            auto mid = lookupInPath(path, segs[i]);
+            if (!mid || mid->scopePath.empty()) return {};
+            path = mid->scopePath;
+        }
+        // 末段：在最后一层里查；查不到就是查不到（不外溢）。
+        if (!lookupInPath(path, segs.back())) return {};
+        return path + segs.back();
+    }
+    return {};
+}
+
 // 在指定路径的那层作用域里查名字：活作用域优先（新鲜），持久上下文兜底。
 std::optional<ParseScopeTable::NameInfo>
 ParseScopeTable::lookupInPath(const std::string& path,
