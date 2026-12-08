@@ -4,8 +4,9 @@
 // 考察理论点：
 //   · Itanium C++ ABI §2.4：**非虚**继承的 non-virtual thunk 就是
 //     `this += 固定偏移; jmp 真实函数` —— 调整量是**编译期常量**（子对象偏移静态可知）。
-//   · 本仓这个常量的唯一计算点在 Sema 的 [relocate] 阶段：
-//       BaseSubobject::offsetToTop = -(子对象偏移)
+//   · 本仓这个常量的唯一计算点在 Sema：直接次基类的
+//       BaseSubobject::offsetToTop = -(子对象偏移)（[relocate] 阶段），
+//     随后由 injectVTableAndRTTI 抄进 VTableSegment::offsetToTop 并填进槽位（learn/73）
 //     三个消费点都读它：① 次表头的 offset-to-top 槽 ② thunk 的 `addq $常量, %rdi`
 //     ③ thunk 标签名（`D_g_thunk16`）。谁都不许再写一遍 `-(int)base.offset`，
 //     否则就是"同一判据两份实现"，两边一旦分叉，就出现"标签说 16、实际加 -24"
@@ -97,7 +98,7 @@ TEST(ThunkAdjust, ThunkUsesImmediateNotVptrRead) {
 }
 
 // =============================================================================
-// ② 次表头的 offset-to-top 与 thunk 的立即数同源（同一个 Sema 回填值）
+// ② 次表头的 offset-to-top 与 thunk 的立即数同源（同一个 VTableSegment 回填值）
 //    ★ 这条是本批的正题：把".quad"那份自己算的 -(int)offset 换成 offsetToTop 之后，
 //      两处只能一起对、一起错 —— 不允许一个对一个错。
 // =============================================================================

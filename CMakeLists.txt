@@ -112,6 +112,7 @@ add_executable(unit_tests
     tests/unit/test_base_class_canon.cpp
     tests/unit/test_qualified_name_ns_chain.cpp
     tests/unit/test_thunk_adjust_single_source.cpp
+    tests/unit/test_vtable_segments.cpp
     tests/unit/test_canonical_scope_source.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp

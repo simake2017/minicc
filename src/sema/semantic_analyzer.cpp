@@ -2056,9 +2056,18 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                 primarySub.baseClassName = baseName;
                 primarySub.hasVTable = true;
                 primarySub.isPrimary = true;
-                primarySub.vtableSegmentOffset = 0;
                 // offset 不在此设置：[relocate] 阶段统一置 0 并摆放其余子对象
                 classType->classLayout.bases.push_back(primarySub);
+
+                // 基类 _ZTV 里的次表段【整段继承】：段所属的子对象住在本对象内部，
+                // 所以段跟着进来，只是 owner 换成这个直接基类（Itanium §2.5.2 的
+                // "virtual table group" 就是这一堆段，不是只有主表）。
+                for (auto& baseSeg : baseType->classLayout.vtableSegments) {
+                    VTableSegment inherited = baseSeg;
+                    inherited.ownerBaseName = baseName;
+                    inherited.offsetInOwner = baseSeg.offset;   // 段在基类子对象内的偏移
+                    classType->classLayout.vtableSegments.push_back(inherited);
+                }
 
                 std::cout << std::format("    ↳ [primary] '{}': {} fields, {} vtable entries\n",
                     baseName, baseType->classLayout.fields.size(),
@@ -2080,8 +2089,15 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                 secSub.baseClassName = baseName;
                 secSub.hasVTable = true;
                 secSub.isPrimary = false;
-                // 次基类子对象偏移由布局重定位统一确定；次表覆写另记录 this 调整量。
-                for (auto& baseEntry : baseType->classLayout.vtableEntries) { // 次基类的vtable entry 不是放到 classLayout里面的
+                // offset 由 [relocate] 阶段统一摆放
+                classType->classLayout.bases.push_back(secSub);
+
+                // 本类的这段次表 = 该基类的【主表槽位】原样抄一份（基类的虚函数
+                // 声明顺序就是槽序）。覆写在下面的方法循环里改写指向；thunk 调整量
+                // 要等子对象偏移定下来，统一由 injectVTableAndRTTI 按段填一次。
+                VTableSegment seg;
+                seg.baseClassName = baseName;
+                for (auto& baseEntry : baseType->classLayout.vtableEntries) {
                     VTableEntry secEntry = baseEntry;
                     // 兜底：baseFunctionName 是权威裸名，正常路径上由条目创建点写入，必非空；
                     // 万一为空则从【句柄】回查（ 不再从符号串反推名字 —— 那是把
@@ -2089,13 +2105,24 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                     if (secEntry.baseFunctionName.empty() && secEntry.method) {
                         secEntry.baseFunctionName = vtableSlotName(secEntry.method->name);
                     }
-                    secSub.entries.push_back(secEntry);
+                    // 基类自己的覆写不算本类的覆写：本类还没改写这段，槽位照指基类实现。
+                    secEntry.isOverridden = false;
+                    secEntry.thunkAdjust = 0;
+                    seg.entries.push_back(secEntry);
                 }
-                classType->classLayout.bases.push_back(secSub);
+                classType->classLayout.vtableSegments.push_back(seg);
+
+                // 该基类自己继承来的次表段同样整段跟着走（owner 换成这个直接基类）。
+                for (auto& baseSeg : baseType->classLayout.vtableSegments) {
+                    VTableSegment inherited = baseSeg;
+                    inherited.ownerBaseName = baseName;
+                    inherited.offsetInOwner = baseSeg.offset;
+                    classType->classLayout.vtableSegments.push_back(inherited);
+                }
 
                 std::cout << std::format("    ↳ [secondary] '{}': {} fields, {} vtable entries\n",
                     baseName, baseType->classLayout.fields.size(),
-                    secSub.entries.size());
+                    seg.entries.size());
             } else {
                 // ═══ 非多态基类 ═══
                 // 字段带限定前缀，无 vtable 贡献
@@ -2431,11 +2458,12 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
             }
         }
 
-        // 查次表 entries（多继承时次基类的覆写）—— 注意：即使主表已命中也要查，
+        // 查次表段（多继承时次基类的覆写）—— 注意：即使主表已命中也要查，
         // 同名函数可能同时存在于主表和次表（如 whoAmI 同时在 A 和 B 中），两处都要更新。
-        for (auto& base : classType->classLayout.bases) {
-            if (base.isPrimary || !base.hasVTable) continue;
-            for (auto& entry : base.entries) {
+        // 扫的是【段】而不是【直接基类】：次表段可以是随基类继承来的（BUGS.md B81），
+        // 段集合才是"这张 _ZTV 里有哪些槽要维护"的权威。
+        for (auto& seg : classType->classLayout.vtableSegments) {
+            for (auto& entry : seg.entries) {
                 std::string entryFuncName = entry.baseFunctionName.empty()
                     ? (entry.method ? vtableSlotName(entry.method->name) : std::string())
                     : entry.baseFunctionName;
@@ -2446,11 +2474,11 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
                     overriddenInSecondary = true; // 覆写了，那么下面就不用在写了
                     // 覆写基类虚函数 → 自身也变成虚函数
                     method->isVirtual = true;
-                    // thunk 调整量：直接取 [relocate] 阶段算好的 offsetToTop
-                    // （= -(子对象偏移)）—— 唯一计算点，不在调用点另算一遍。
-                    entry.thunkAdjust = base.offsetToTop;
-                    std::cout << std::format("      ↳ override in secondary '{}': thunkAdjust={}\n",
-                        base.baseClassName, entry.thunkAdjust);
+                    // thunk 调整量不在这里算：此时子对象偏移还没摆完（[relocate] 在
+                    // 方法循环之前只摆了直接基类）。统一由 injectVTableAndRTTI 按
+                    // 段的 offset 填一次 —— 一个量只有一个计算点。
+                    std::cout << std::format("      ↳ override in secondary '{}'（thunk 调整量待定）\n",
+                        seg.baseClassName);
                     break;
                 }
             }
@@ -2465,14 +2493,22 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
         if (method->isVirtual) {
             classType->classLayout.hasVTable = true;
 
-            if (!overriddenInPrimary && !overriddenInSecondary) { // 既没有覆盖主虚函数 又没有覆盖次虚函数
+            // 主表新增一槽的三个来源：
+            //   ① 本类新引入的虚函数；
+            //   ② 覆写【次基类】的虚函数（Itanium §2.5.2 的例外只覆盖主基类：
+            //      "unless it overrides a function from the primary base"）——
+            //      漏了 ② ⇒ 经派生类指针的虚派发在主表搜不到槽，退化成直接调用，
+            //      再派生一层就静默错答（BUGS.md B80）。
+            //    次表段里那份照旧改指本类实现（thunk 负责 this 调整）。
+            if (!overriddenInPrimary) {
                 VTableEntry entry;
-                entry.method = method;       // 本类新引入的虚函数：新占一个槽位（符号由句柄给出）
+                entry.method = method;       // 符号由句柄给出（vtableEntrySymbol）
                 entry.baseFunctionName = methodNameInVTable;
                 entry.signature = selfSignature;  // 槽位身份的另一半：形参类型链
+                entry.isOverridden = overriddenInSecondary; // ② 的槽位本身就是覆写
                 entry.index = static_cast<uint32_t>(
                     classType->classLayout.vtableEntries.size());
-                classType->classLayout.vtableEntries.push_back(entry); // 也就是说classLayout 只会放 主基类和自己的虚函数
+                classType->classLayout.vtableEntries.push_back(entry);
             }
         }
         std::cout << std::format("  ◀◀ END override check for '{}' (class '{}')\n",
@@ -2634,9 +2670,10 @@ void SemanticAnalyzer::computeClassLayout(ClassDeclPtr decl) {
     offset = currentFieldOffset;
 
     classType->classLayout.totalSize = alignTo(offset, maxAlign); // 最终长度也会进行一个对齐
-    if (decl->fields.empty() && hasVTable) {
-        classType->classLayout.totalSize = 8;
-    }
+    // 这里【不再】有"无字段且多态 ⇒ 8 字节"的捷径：它只对"自己一个 vptr"成立，
+    // 对 `struct D : A, B {}`（两个多态基类 + 自身无字段）会把 16 拍成 8 ——
+    // 构造期写 B 子对象的 vptr 直接越界（BUGS.md B82）。上面的 currentFieldOffset
+    // 已经按子对象尾部累加，无字段时它就是正确尺寸。
 }
 
 // 固定虚表索引并绑定 RTTI；对象 vptr 指向首方法槽，type_info 位于其前一槽。
@@ -2648,18 +2685,44 @@ void SemanticAnalyzer::injectVTableAndRTTI(TypePtr classType) {
         classType->classLayout.vtableEntries[i].index = static_cast<uint32_t>(i);
     }
 
-    // ── 多继承：计算次表段在 _ZTV 符号内的字节偏移 ──
+    // ── 次表段：子对象偏移 → offset-to-top → thunk 调整量（唯一计算点）──
+    // 放在这里而不是 [relocate]：段里的覆写槽是【方法循环】记下的，而 [relocate]
+    // 在方法循环之前就跑了。位置晚一步，但一个量仍然只算一次。
+    //   直接次基类：段的子对象偏移 = 该子对象偏移，ott 直接抄子对象那份；
+    //   继承来的段：子对象偏移 = owner 子对象偏移 + 段在 owner 内的偏移。
+    for (auto& seg : classType->classLayout.vtableSegments) {
+        for (auto& sub : classType->classLayout.bases) {
+            if (seg.ownerBaseName.empty() ? (sub.baseClassName != seg.baseClassName)
+                                          : (sub.baseClassName != seg.ownerBaseName)) continue;
+            if (seg.ownerBaseName.empty()) {
+                seg.offset = sub.offset;
+                seg.offsetToTop = sub.offsetToTop;   // 不重算，同源
+            } else {
+                seg.offset = sub.offset + seg.offsetInOwner;
+                seg.offsetToTop = -static_cast<int>(seg.offset);
+            }
+            break;
+        }
+        uint32_t overridden = 0;
+        for (auto& entry : seg.entries) {
+            if (!entry.isOverridden) continue;
+            entry.thunkAdjust = seg.offsetToTop;
+            ++overridden;
+        }
+        std::cout << std::format(
+            "    [MI] secondary '{}': offset {}, ott {}, {} slots（覆写 {} 个走 thunk）\n",
+            seg.baseClassName, seg.offset, seg.offsetToTop, seg.entries.size(), overridden);
+    }
+
+    // ── 次表段在 _ZTV 符号内的字节偏移 ──
     // _ZTV 布局：[主表头 16B][主表槽位...][次表头 16B][次表槽位...]...；每段表头 16B
     //   = 8B offset-to-top + 8B RTTI ptr；主表段 vtableSegmentOffset = 0
     //   （vptr 直接指主表头后 16B 处）。
     uint32_t segmentOffset = 16 + static_cast<uint32_t>(
         classType->classLayout.vtableEntries.size()) * 8;
-    for (auto& base : classType->classLayout.bases) {
-        if (base.isPrimary || !base.hasVTable) continue;
-        base.vtableSegmentOffset = segmentOffset;
-        segmentOffset += 16 + static_cast<uint32_t>(base.entries.size()) * 8;
-        std::cout << std::format("    [MI] secondary '{}' vtableSegmentOffset={}\n",
-            base.baseClassName, base.vtableSegmentOffset);
+    for (auto& seg : classType->classLayout.vtableSegments) {
+        seg.vtableSegmentOffset = segmentOffset;
+        segmentOffset += 16 + static_cast<uint32_t>(seg.entries.size()) * 8;
     }
 }
 

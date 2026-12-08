@@ -95,9 +95,9 @@ related: ["[[docs/learn/13-name-mangling]]", "[[docs/learn/17-multiple-inheritan
 | [B72](#b72-类内裸调用成员方法时实参错位this-未传) | `struct A{int f(int x){return x+1;} int g(){return f(2);}}` ⇒ clang 3 / minicc **1**：裸调用按普通函数发射（实参从 `%rdi` 起），被调方第一个参数却是 `this` ⇒ 带参调用整体错位（无参时看不出；派生类裸调用基类方法同样中招） | `src/sema/semantic_analyzer.cpp`（`inferCall` 成员分支的符号回填点） | **大**（静默算错，看起来能用） | ✅ 已修 |
 | [B78](#b78-多继承-this-调整量算了三遍thunk-形参是装饰) | `D : A, B` 经 `B*` 调用覆写函数时的 this 调整量 `-16` 在**三处各算一遍**（Sema `thunkAdjust` / 次表头 offset-to-top / thunk 运行期读 `vptr[-2]`），而 `emitThunk` 的形参只进注释 ⇒ 两处一旦漂移，"标签说 16、实际加 -24"编译链接全过、只有运行值变 | `src/sema/semantic_analyzer.cpp`（`[relocate]` 产出 `offsetToTop`）+ `src/codegen/codegen.cpp`（次表头 / `emitThunk`） | 中（潜伏错位，无测试可观测） | ✅ 已修 |
 | [B79](#b79-限定名换算的答案来源不唯一sema-自己拼串-vs-名字表) | 限定名换算的"答案"由 Sema 自己拼字符串猜（两份事实），命名空间限定的**自由函数 / 全局变量**靠 `inferCall` / `inferVar` 各自的兜底扫描才过；换成查名字表后 **9 个既有单测立刻红** —— 证明作用域事实只活在"解析它的那个 Sema"里 | `src/sema/parse_scope.cpp`（`canonical`）+ `src/sema/semantic_analyzer.cpp`（适配器 + `seedNameScopes`） | **大**（判据两份来源；表无自我完备） | ✅ 已修 |
-| [B80](#b80-覆写次基类的虚函数不在主表占槽itanium-例外只看主基类) | `D : A, B` 里 `D::g` 覆写次基类 B 的虚函数 ⇒ Itanium 要求主表也占一槽（直接填 `D::g`），minicc 只进 B 的次表 ⇒ 经 `D*` 的虚调用在主表搜不到槽，**退化成直接调用**：`E : D` 再覆写时 clang rc=231 / minicc rc=**200**（静默错答） | `src/sema/semantic_analyzer.cpp:2512`（新增槽的判定）+ `src/codegen/codegen.cpp:2797`（虚派发只在主表搜） | ★ **大**（静默错答；`_ZTV` 与 clang 少一格） | ⬜ 未修 |
-| [B81](#b81-次表段不随继承传递e--d-时-_ztv1e-里没有-b-段) | `D : A, B` 被 `E : D` 继承后，D 的次表段（B 段）不进入 `_ZTV1E`，E 的 `classLayout.bases` 只有 D ⇒ `B* pb = &e; pb->h()` 派发到 `D::h`：clang rc=231 / minicc rc=**200**；E 用隐式构造时叠加 B68 ⇒ rc=**139 SIGSEGV** | `src/sema/semantic_analyzer.cpp`（继承循环只承接主基类的 `vtableEntries`）+ CodeGen 次 vptr 安装 | ★ **大**（静默错答 + SIGSEGV） | ⬜ 未修 |
-| [B82](#b82-空字段派生类的-totalsize-被拍成-8基类子对象那根-vptr-写到分配外) | `struct D : A, B {}`（自身无字段、两个多态基类）⇒ `computeClassLayout` 的「无字段 ⇒ 8」捷径命中，`Total size: 8 bytes`（clang `sizeof(D)`=**16**）⇒ 构造期写 B 子对象的 vptr 在 +8，**越出分配范围 8 字节** | `src/sema/semantic_analyzer.cpp:2680`（`if (decl->fields.empty() && hasVTable) totalSize = 8;`） | ★ **大**（静默踩内存：栈越界 / `new` 堆越界） | ⬜ 未修 |
+| [B80](#b80-覆写次基类的虚函数不在主表占槽itanium-例外只看主基类) | `D : A, B` 里 `D::g` 覆写次基类 B 的虚函数 ⇒ Itanium 要求主表也占一槽（直接填 `D::g`），minicc 只进 B 的次表 ⇒ 经 `D*` 的虚调用在主表搜不到槽，**退化成直接调用**：`E : D` 再覆写时 clang rc=231 / minicc rc=**200**（静默错答） | `src/sema/semantic_analyzer.cpp:2512`（新增槽的判定）+ `src/codegen/codegen.cpp:2797`（虚派发只在主表搜） | ★ **大**（静默错答；`_ZTV` 与 clang 少一格） | ✅ 已修（learn/73） |
+| [B81](#b81-次表段不随继承传递e--d-时-_ztv1e-里没有-b-段) | `D : A, B` 被 `E : D` 继承后，D 的次表段（B 段）不进入 `_ZTV1E`，E 的 `classLayout.bases` 只有 D ⇒ `B* pb = &e; pb->h()` 派发到 `D::h`：clang rc=231 / minicc rc=**200**；E 用隐式构造时叠加 B68 ⇒ rc=**139 SIGSEGV** | `src/sema/semantic_analyzer.cpp`（继承循环只承接主基类的 `vtableEntries`）+ CodeGen 次 vptr 安装 | ★ **大**（静默错答 + SIGSEGV） | ✅ 已修（learn/73） |
+| [B82](#b82-空字段派生类的-totalsize-被拍成-8基类子对象那根-vptr-写到分配外) | `struct D : A, B {}`（自身无字段、两个多态基类）⇒ `computeClassLayout` 的「无字段 ⇒ 8」捷径命中，`Total size: 8 bytes`（clang `sizeof(D)`=**16**）⇒ 构造期写 B 子对象的 vptr 在 +8，**越出分配范围 8 字节** | `src/sema/semantic_analyzer.cpp:2680`（`if (decl->fields.empty() && hasVTable) totalSize = 8;`） | ★ **大**（静默踩内存：栈越界 / `new` 堆越界） | ✅ 已修（learn/73） |
 | [B76](#b76-相对限定名的命名空间链不外溯基类与表达式两域) | `namespace a{namespace b{struct D:b::C{};}}` ⇒ clang rc=8 / minicc `Base class 'b::C' not found`；`outer` 内 `inner::Q::sv` ⇒ clang rc=25 / minicc `Undefined variable`：换算只拼当前命名空间整串，不外溯；且表达式域根本没接换算（扁平键 + 三个限定者使用点） | `src/sema/semantic_analyzer.cpp`（`canonicalQualifiedName` + `inferVar` 符号表两段查） | **大**（合法程序被拒；命名空间内相对写法几乎全灭） | ✅ 已修 |
 | [B77](#b77-初始化列表不认限定的构造函数名parser-层) | `struct D : B { D() : ns::B() {} };` ⇒ clang 通过 / minicc `[Parse Error] Expected '(' after member name in initializer`：mem-initializer 只接受裸名，`ns::B` / `Outer::Inner` 这类限定构造名在 parser 就断 | `src/parse/parser.cpp`（parseCtorInitializer 的成员名解析） | 中（合法程序被拒；构造名限定写法常见） | ⬜ 未修 |
 | [B75](#b75-基类名的第三种口径源码写法--登记名) | `struct Outer{struct Inner{};struct D:Inner{};}` / `namespace ns{struct D:B{};}` / `namespace outer{struct D:inner::B{};}` ⇒ 全部 `Base class 'X' not found`：`baseClassNames` 存**源码写法**，而类型表/基类链/类图/CodeGen 八个消费点全按**登记名**读 | `src/sema/semantic_analyzer.cpp`（新增 `canonicalBaseName` + `processClassDecl` 继承循环写回 AST） | **大**（四类合法程序被拒收；命名空间内继承几乎全灭） | ✅ 已修 |
@@ -4924,11 +4924,18 @@ ctest 508 → **518**；集成 192 → **194** 份；既有基线**只有两处�
 基类名仍无独立 `location`（诊断锚类声明起点）／命名空间内的**裸名**调用自由函数
 （`inner` 里写 `helper()`）仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-## B80. 覆写次基类的虚函数不在主表占槽（Itanium 例外只看主基类）（open）
+## B80. 覆写次基类的虚函数不在主表占槽（Itanium 例外只看主基类）（fixed）
 
-- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2512`（新增主表槽的判定）、`src/codegen/codegen.cpp:2797`（虚派发只在主表搜）、docs/BUGS.md B75/B78
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`（主表占槽判定）、`src/ast/type.h:VTableSegment`、docs/learn/73、docs/BUGS.md B75/B78
 
-**登记**：2026-12-07 实测，未修
+**登记**：2026-12-07 实测
+
+**修复记录（2026-12-08，docs/learn/73）**：主表新增槽的判据收成一条 `if (!overriddenInPrimary)` ——
+覆写次基类时主表新增一格、直接填本类实现（`thunkAdjust = 0`），次表段那格照旧改指本类实现
+（发射时变 thunk）。单测 `VTableSegments.SecondaryOverrideTakesPrimarySlot` + 集成 14
+（`tests/mi/test_mi_14_secondary_override_primary_slot.cpp`，rc=231 双对拍 clang）；
+
+突变：判据退回 `!overriddenInPrimary && !overriddenInSecondary` ⇒ 单测红、集成运行 200。
 
 **最小复现**：
 
@@ -4983,11 +4990,20 @@ _ZTV1D（minicc，48 字节）            _ZTV1D（clang，56 字节）
 **修法方向**：`overriddenInSecondary` 不再阻止主表新增 —— 主表追加一槽指向本类实现，
 次表照旧填 thunk；槽序 = 声明顺序、排在继承槽之后。
 
-## B81. 次表段不随继承传递：`E : D` 时 `_ZTV1E` 里没有 B 段（open）
+## B81. 次表段不随继承传递：`E : D` 时 `_ZTV1E` 里没有 B 段（fixed）
 
-- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2088`（继承循环仅承接主基类 `vtableEntries`）、`src/codegen/codegen.cpp`（次 vptr 安装）、docs/BUGS.md B68/B80
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`（继承循环的段承接）、`src/ast/type.h:VTableSegment`、docs/learn/73、docs/BUGS.md B68/B80
 
-**登记**：2026-12-07 实测，未修
+**登记**：2026-12-07 实测
+
+**修复记录（2026-12-08，docs/learn/73）**：段的身份从「直接基类子对象」里拆出来 —— 新增
+`VTableSegment`（`ownerBaseName` / `offsetInOwner` / `offset` / `offsetToTop`，`entries` 一并搬入），
+继承循环把基类 `_ZTV` 里的次表段**整段承接**（owner 换成直接基类）；`_vptr` 安装五处与虚表发射
+都改读 `classLayout.vtableSegments`，不再从 `bases` 反推。单测
+`VTableSegments.SegmentInheritedThroughDerivation` + 集成 15
+（`tests/mi/test_mi_15_inherited_secondary_segment.cpp`，rc=200 双对拍 clang）；
+
+突变：删掉承接那一行 ⇒ 单测红、集成 SIGSEGV（Python 返回码 -11）。
 
 **最小复现**：
 
@@ -5019,11 +5035,18 @@ int main() { E e; B* pb = &e; return pb->h(); }
 **修法方向**：把主基类的 `bases` 递归承接进派生类，次表段按派生类自己的槽序重新发
 （未覆写项直接引用基类函数、覆写项发新 thunk）；构造期按承接后的 `bases` 重装每根次 vptr。
 
-## B82. 空字段派生类的 totalSize 被拍成 8：基类子对象那根 vptr 写到分配外（open）
+## B82. 空字段派生类的 totalSize 被拍成 8：基类子对象那根 vptr 写到分配外（fixed）
 
-- severity: high ｜ status: **open** ｜ related: `src/sema/semantic_analyzer.cpp:2680`（`fields.empty() && hasVTable` 捷径）、`src/codegen/codegen.cpp:1466`/`:1834`（按 `totalSize` 分配）、docs/BUGS.md B11
+- severity: high ｜ status: **fixed** ｜ related: `src/sema/semantic_analyzer.cpp`（`computeClassLayout` 末尾）、`src/codegen/codegen.cpp`（按 `totalSize` 分配）、docs/learn/73、docs/BUGS.md B11
 
-**登记**：2026-12-07 实测，未修
+**登记**：2026-12-07 实测
+
+**修复记录（2026-12-08，docs/learn/73）**：删除 `fields.empty() && hasVTable ⇒ totalSize = 8` 捷径 ——
+`currentFieldOffset` 本来就按「所有基类子对象尾部」累加，无字段时它已是正确尺寸。单测
+`VTableSegments.EmptyDerivedSizeCoversAllSubobjects`（`totalSize == 16`）+ 集成 16
+（`tests/mi/test_mi_16_empty_derived_size.cpp`：相邻 guard 变量当观测点，rc=2 双对拍 clang）；
+
+突变：恢复捷径 ⇒ 单测红、集成运行 101（guard 被冲）。
 
 **最小复现**：
 

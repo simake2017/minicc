@@ -41,6 +41,30 @@
 
 ### 最近批次（完整记录）
 
+✅ **多继承虚表与 Itanium ABI 对齐已完成（BUGS.md B80/B81/B82，docs/learn/73）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:2557`（`computeClassLayout` 上方）问的那句
+「**布局的时候要按我说的把 vtable entry 放到 layout 里么？昨天说了不符合 Itanium 规则，有修改吗**」
+—— 核实：只登记未修，三条全是 `open`。
+① **三张脸**（都与 clang 对拍）：**B80** 覆写**次基类**虚函数不在主表占槽（Itanium §2.5.2 的
+例外只看主基类）⇒ `E : D` 经 `D*` 的虚调用在主表搜不到槽、退化成直接调用（clang 231 /
+minicc **200**）；**B81** 次表段不随继承传递 ⇒ `B* pb = &e; pb->h()` 派发到 `D::h`（clang 231 /
+minicc 200），隐式构造时 **SIGSEGV**；**B82** `struct D : A, B {}` 的 `totalSize` 被
+「无字段 ⇒ 8」捷径拍成 8（clang `sizeof`=16）⇒ 次 vptr 写到分配外。
+② **结构**：段的身份从「直接基类子对象」里拆出来 —— 新增 `VTableSegment`
+（`ownerBaseName` / `offsetInOwner` / `offset` / `offsetToTop` / `vtableSegmentOffset` /
+`entries`），段集合由 Sema 的 `classLayout.vtableSegments` 唯一给出；CodeGen 的虚表发射与
+**五处** `_vptr` 安装全部读它，不再从 `bases` 反推；`BaseSubobject` 退回纯对象布局。
+③ **判据**：主表新增槽收成 `!overriddenInPrimary` 一条；段偏移 / ott / thunk 调整量在
+`injectVTableAndRTTI` **单点**填（为什么不在 `[relocate]`：段里的覆写标记是方法循环写的，
+而 `[relocate]` 跑在它之前）；`totalSize = 8` 捷径删除。
+单测 `VTableSegments.*` **6 例** + 集成 14/15/16（rc=231/200/2，双对拍 clang；`_ZTV1E` 与
+clang **逐槽同序**）。突变 **3/3** 两侧全红（主表不占槽 ⇒ 200；段不继承 ⇒ SIGSEGV；
+尺寸捷径 ⇒ guard 被冲得 101）。ctest 524 → **530**；集成 197 → **200** 份，
+既有基线 **8 份有意漂移**（新增主表槽 / 新日志措辞 / 新段），其余逐字节不变。
+文档 docs/learn/73 + BUGS.md B80/B81/B82（open → fixed）+ ROADMAP §0.1 批 0-22 ✅ + README。
+★ **边界**：虚继承（vbase 偏移）/ 协变返回 thunk（B65 同族）/ construction vtable /
+菱形下同一基类两个子对象的段归属，均未做。
+
 ✅ **全局类对象完整存储与地址表示已完成（BUGS.md B50，docs/learn/72）** ——
 ① 全局类对象按 Sema 类表中的 `classLayout.totalSize` 发射 `.zero`，不再固定 8 字节；
 ② `visit(VarExpr)` 的全局类值取地址，标量/类指针仍加载值；既有 sret 与引用返回复用该约定。
@@ -148,44 +172,6 @@ clang rc=8 / 修前 `Base class 'b::C' not found`（`b` 是 `a` 的成员，外�
 不完整类型）全无 —— 同一族但另立一批／★ 别混判：`struct D : B {}`（B 有用户构造、D 没有）
 修前 0 vs clang 1 是 **B68**，不是本条。
 
-✅ **限定名的两种口径已完成（BUGS.md B73，docs/learn/67）** ——
-★ 起点是用户核对 `registerFunction` 时连问三句：`semantic_analyzer.cpp:2641` 的
-`m_functionMap[fullName]` **覆盖语义**（同名不同元数的重载只剩最后一个）、`:3838` 的
-`m_currentClassName` 与 `qualifier` 是不是全限定名、以及「**这两个地方是应该改成
-全限定还是不需要？**」—— 第三问把范围从"一处"扩成"整条链"，于是有了全仓
-**10 个限定者使用点**的盘点。
-① **盘点结论**：内核（`m_classDecls` / `m_classTypes` / `resolveQualifiedField` /
-`findStaticDataMember` / `findMethodInHierarchy`）**统一吃登记名 —— 这个口径是对的**；
-缺的是"源拼写 → 登记名"那一次翻译。而且只有 `inferCall` 换算过（**同一判据两份实现，
-只有一份对**），`inferVar` 两处 + `inferMember` 一处全是裸用。
-② **两条新坑（修的途中撞出）**：
-**(a)** `lookupVisibleType` 只答**单段名**（"`C` 在这里可见吗"），而 `B::C` 要按
-[basic.lookup.qual]/1 **逐段**解析，且嵌套表存的是**直接**嵌套类（`B::C` 的 `C`
-不在 `A` 的嵌套表里）⇒ `registeredClassName` 写成 while 循环：首段走
-`lookupVisibleType`、后续段走 `nestedClasses`；
-**(b)** **限定调用从来没走过类方法表** —— 名字表的键是 `类::方法名`（`A::sm`），
-同名不同元数的重载在这个键上**互相覆盖** ⇒ `A::sm(5)` 静默选中 `sm()`（clang 5 / minicc 2）。
-修法是把限定名**分解**成"起点类（登记名）+ 裸成员名"，再接进成员判决的**第三个入口**。
-③ **一处新判据**：非静态 + 类外 + 无对象 ⇒ 拒收
-`call to non-static member function without an object argument`（clang 同文案同列号：
-诊断锚点补到限定名**末段**）；类内/限定基类则补隐式 this（改写成 `this->f()`）。
-★ 修前这条**编译通过、运行得 7**（把实参当 this）—— 与 B70 同族。
-测试 tests/unit/test_qualified_name_canon.cpp（`QualifiedNameCanon.*` **8 例**，
-④ 断言 **AST 形态**、⑦ 断言"起点类来自限定者"）+ 集成正例 49（rc=**44**，
-双对拍 clang）+ 负例 50（位置 24:15 逐列一致）/ 51（嵌套类限定访问 private）；
-突变验证 **4/4** 两侧全红（`tools/verify-qualified-name-canon-mutations.sh`）。
-★ **两个测试盲区**：**(a)** m2 在**类内不可观测** —— 限定者恰为当前类时，限定入口与
-裸调用入口结果相同，必须用「**限定基类**」（⑦）或「**类外**」（⑧）的形态才看得见；
-**(b)** **负例头注释里的期望文案会被预处理器打进日志**（`[pp] [src-line] <SRC>…</SRC>`）
-⇒ 突变脚本的 grep 必须只看 `^[ERROR]` 行（m4 第一次就是这么漏网的）。
-全量 ctest 478 → **487**；集成 183 → **186** 份（新增 3 份，其余**逐字节零漂移**）；build 0 警告。
-文档 docs/learn/67 + BUGS.md B73（连带登记 **B74**：自由函数重载的符号定名冲突
-`symbol 'f' is already defined` —— 那是"符号怎么定名"，不是"名字怎么查"，另立一批）
-+ ROADMAP §0.1 批 0-17 ✅ + README 计数器。
-★ **边界**：类外静态成员的**类外定义**（`int Q::count = 0;`）限定者要从全局查、规则不同
-（B60/B62 族，未改）／模板蓝图表 `m_classTemplates` 的键口径未纳入／访问诊断列号锚在
-成员访问表达式（clang 锚成员名，差 7 列）／`using Base::f;` 仍不支持。
-
 ✅ **限定名的答案来自名字表已完成（BUGS.md B79，docs/learn/71）** ——
 ★ 起点是用户看完 learn/69 后问的那句「**`semantic_analyzer.cpp:801` 这个方法里面对于
 前面是 ns 的解析成全限定名了吗，怎么看着还是没有**」—— 实测：类与静态成员答得出，
@@ -227,7 +213,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 种子只灌"引入作用域的名字"（别名、枚举项、成员名不进表）／基类名仍无独立 `location`／
 命名空间内写**裸名**调自由函数仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-### 历史批次索引（64 批 → 产物指针）
+### 历史批次索引（65 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -296,6 +282,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 63 | 限定名的答案来自名字表（canonical 进表 + seedNameScopes；BUGS.md B79，docs/learn/71） | learn/71 ｜ B79 ｜ tests×4 |
 
 | 64 | 全局类对象完整存储与地址表示（BUGS.md B50） | learn/72 ｜ B50 ｜ tests×4 |
+| 65 | 多继承虚表与 Itanium ABI 对齐（BUGS.md B80/B81/B82） | learn/73 ｜ B80/B81/B82 ｜ tests×4 |
 
 ### 交接状态
 
@@ -309,7 +296,9 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 类体 static 成员解析日志空名 / Sema `stack@` 与 CodeGen 槽位不同源 / `const T&` 的两种表示
 —— 见 ROADMAP §0.1 批 0-6~0-10；★ B59 已被同日的「模板限定表达式丢失多级链」占用，故顺延）
 + **B74**（自由函数重载的符号定名冲突 `symbol 'f' is already defined` —— 符号怎么定名，
-不是名字怎么查；改 Itanium 式形参 mangling，会牵动 CodeGen/链接器/全部基线）→
+不是名字怎么查；改 Itanium 式形参 mangling，会牵动 CodeGen/链接器/全部基线）
++ ~~**B80/B81/B82**（多继承虚表三条 ABI 偏差）~~ ✅ learn/73 —— 剩余同族边界：虚继承的
+vbase 偏移 / 协变返回的双调整（B65 族）/ construction vtable / 菱形下同基类两子对象的段归属 →
 **§0.2 主线 L 对象模型与布局**（★ 2026-11-20 用户定向："不只是模板，是 C++ 原理 + 布局原理"；
 L1 对齐与 `sizeof`/`alignof` → L2 EBO + [class.prop] + 拷贝/移动语义 → L3 虚继承 →
 L4 对象生命周期 → L5 可选 位域/union）→

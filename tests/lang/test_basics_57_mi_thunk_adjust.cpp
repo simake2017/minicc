@@ -12,8 +12,9 @@
 // 考察理论点：
 //   · Itanium C++ ABI §2.4：**非虚**继承的 this 调整是**编译期常量**
 //     （non-virtual thunk = `this += fixed; jmp`），不是运行期查表。
-//   · 这个常量的唯一来源是 Sema [relocate] 阶段算出的 BaseSubobject::offsetToTop
-//     （= -(子对象偏移)），次表头的 offset-to-top 与 thunk 的 addq 都读它（learn/70）。
+//   · 这个常量的唯一来源是 Sema：[relocate] 算出 BaseSubobject::offsetToTop
+//     （= -(子对象偏移)），injectVTableAndRTTI 抄进 VTableSegment::offsetToTop 并填进
+//     槽位；次表头的 offset-to-top 与 thunk 的 addq 都读它（learn/70、learn/73）。
 //   ★ 覆写函数必须【读字段】：若只返回常量，this 错了也看不出来 ——
 //     B68 的同款教训（无参方法看不出 this 错位，learn/66）。
 //   ★ 构造必须显式写 `D() : A(), B()`：合成的默认构造不调基类构造（B68），

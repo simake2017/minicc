@@ -138,14 +138,34 @@ struct BaseSubobject {
     uint32_t    offset = 0;           // 子对象在完整对象中的起始偏移
     bool        hasVTable = false;    // 该子对象是否带 _vptr（基类是否多态）
     bool        isPrimary = false;    // 是否主基类（与派生类共享主表）
-    uint32_t    vtableSegmentOffset = 0;  // 本表段在 _ZTV 符号内的字节偏移
-                                          //（vptr = &_ZTV + 段偏移 + 16）
     // 次基类→最派生对象的 this 调整量 = -(子对象偏移)。
-    // 唯一计算点在 Sema 的 [relocate] 阶段（与 offset 同时产出）；三个消费点
-    // （次表头的 offset-to-top / thunk 的 addq / thunk 标签名）都读它，
-    // 不再各自算一遍 -(int)offset —— 那是"同一判据两份实现"的老路（learn/70）。
+    // 唯一计算点在 Sema 的 [relocate] 阶段（与 offset 同时产出）；VTableSegment
+    // 直接抄这个值（不重算）。消费点三处（次表头 / thunk 的 addq / thunk 标签名）
+    // 都读它，谁都不再自己写 -(int)offset —— 那是"同一判据两份实现"的老路（learn/70）。
     int         offsetToTop = 0;
-    std::vector<VTableEntry> entries;     // 次表槽位（仅非主多态基类有意义）
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VTableSegment：vtable 里的一个【次表段】（Itanium C++ ABI §2.5.2）
+// ─────────────────────────────────────────────────────────────────────────────
+// 一张 _ZTV 的物理形态 = [主表段：表头 + 槽位...][次表段 1][次表段 2]...，每段表头
+// 16 字节（offset-to-top + type_info 指针），vptr 指向段内第一个槽位。
+//
+// 关键：段的集合 ≠ 直接基类的集合。
+//   struct D : A, B {}   ⇒ B 段来自 D 的直接次基类，子对象就住在 D 里；
+//   struct E : D {}      ⇒ B 子对象住在 E 里，B 段【整段搬进】_ZTV1E —
+//                          owner 是 E 的直接基类 D，而不是 E 自己。
+// 早先把次表槽位挂在 BaseSubobject::entries 上，只能表达第一种：第二种整段丢失，
+// 经 B* 的虚派发在 E 上找不到 B 段（BUGS.md B81，静态错答 + SIGSEGV）。
+struct VTableSegment {
+    std::string baseClassName;         // 段对应的基类（登记名）
+    std::string ownerBaseName;         // 空 = 本类的直接次基类；否则段随该直接基类继承而来
+    uint32_t    offsetInOwner    = 0;  // 属 ownerBaseName 时，子对象在 owner 内的偏移
+    uint32_t    offset           = 0;  // 子对象在完整对象中的偏移（[relocate] 唯一填）
+    int         offsetToTop      = 0;  // = -offset；次表头与 thunk 立即数的同一来源
+    uint32_t    vtableSegmentOffset = 0;  // 段在 _ZTV 符号内的字节偏移
+                                          //（vptr = &_ZTV + 段偏移 + 16）
+    std::vector<VTableEntry> entries;  // 槽位；覆写槽的 thunkAdjust 由 [relocate] 统一填
 };
 
 // 模板实参按种类保存，对应 clang/AST/TemplateBase.h: TemplateArgument。
@@ -218,6 +238,9 @@ struct ClassLayout {
     bool                     hasVTable   = false; // 是否有虚函数表
     std::vector<FieldInfo>   fields;             // 所有字段（含继承的，名字已限定）
     std::vector<VTableEntry> vtableEntries;      // 主虚表条目（主基类槽位合并结果）
+    // 次表段：直接次基类各一段 + 基类 _ZTV 里继承来的段（顺序即 _ZTV 内的物理顺序）。
+    // 主表段不在这里 —— 它由 vtableEntries + 固定表头隐式构成。
+    std::vector<VTableSegment> vtableSegments;
 
     // 多继承扩展（[class.mi]）：全部基类子对象（含单继承的 0/1 个）。
     // 单继承时 = {一个元素, offset=0, isPrimary=true}，行为退化为原实现。

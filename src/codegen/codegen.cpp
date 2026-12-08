@@ -316,21 +316,20 @@ void CodeGen::emitVTable(const std::string& className, TypePtr classType) {
     }
 
     // ── 次表段（secondary vtable segments）──
-    // 每个次基类各占一段，表头 ott=-子对象偏移，槽位覆写项用 thunk
-    for (auto& base : classType->classLayout.bases) {
-        if (base.isPrimary || !base.hasVTable) continue;
-
+    // 顺序即 _ZTV 内的物理顺序：直接次基类各一段，随后是随基类继承来的段
+    // （段集合由 Sema 的 vtableSegments 给出，CodeGen 不再从 bases 反推）。
+    for (auto& seg : classType->classLayout.vtableSegments) {
         emitData(std::format("    # ── secondary vtable for '{}' @ offset {} ──",
-            base.baseClassName, base.offset));
-        // offset-to-top 直接取 Sema 回填的调整量（唯一计算点 = [relocate]），
+            seg.baseClassName, seg.offset));
+        // offset-to-top 直接取 Sema 回填的调整量（唯一计算点），
         // 与 thunk 的 addq 常量、thunk 标签名同源 —— 三处不可能各自漂移。
         emitData(std::format("    .quad {}                   # offset-to-top = {}（次基类 '{}' 子对象偏移取反）",
-            base.offsetToTop, base.offsetToTop, base.baseClassName));
+            seg.offsetToTop, seg.offsetToTop, seg.baseClassName));
         emitData(std::format("    .quad {}       # RTTI type_info 指针（次表段的 typeinfo 与主表相同）", rttiLabel));
 
         // 次表虚函数条目（覆写项填 thunk 地址，非覆写项填基类函数地址）
-        for (size_t i = 0; i < base.entries.size(); ++i) {
-            auto& entry = base.entries[i];
+        for (size_t i = 0; i < seg.entries.size(); ++i) {
+            auto& entry = seg.entries[i];
             const std::string sym = vtableEntrySymbol(entry);
             if (entry.isOverridden && entry.thunkAdjust != 0) {
                 // 发射 thunk 跳板（简化 mangling：类名_函数名_thunk偏移）
@@ -554,15 +553,14 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
             emit("addq $16, %rcx              # 跳过 offset-to-top 与 RTTI，指向 vtable[0]");
             emit("movq %rcx, (%rax)           # 安装主 _vptr 到对象首 8 字节");
 
-            // 次 vptr：每个次基类各一个，指向对应次表段
-            for (auto& base : m_currentClassType->classLayout.bases) {
-                if (base.isPrimary || !base.hasVTable) continue;
-                uint32_t vptrOffset = base.vtableSegmentOffset + 16;
+            // 次 vptr：每个次表段各一个（含随基类继承来的段），指向对应段
+            for (auto& seg : m_currentClassType->classLayout.vtableSegments) {
+                uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
-                    vtableLabel, base.baseClassName));
+                    vtableLabel, seg.baseClassName));
                 emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
                 emit(std::format("movq %rcx, {}(%rax)     # 安装次 _vptr（偏移 {} 处）",
-                    base.offset, base.baseClassName));
+                    seg.offset, seg.baseClassName));
             }
         }
         // 判据单点：这条初始化是不是基类构造 —— Sema 回填时已裁定（isBaseInit），
@@ -675,15 +673,14 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
             emit(std::format("leaq {}(%rip), %rcx    # 取 vtable 首地址", vtableLabel));
             emit("addq $16, %rcx              # 跳过 offset-to-top 与 RTTI，指向 vtable[0]");
             emit("movq %rcx, (%rax)           # 重新安装主 _vptr（覆盖基类写入的）");
-            for (auto& base : m_currentClassType->classLayout.bases) {
-                if (base.isPrimary || !base.hasVTable) continue;
-                uint32_t vptrOff = base.vtableSegmentOffset + 16;
+            for (auto& seg : m_currentClassType->classLayout.vtableSegments) {
+                uint32_t vptrOff = seg.vtableSegmentOffset + 16;
                 emit("movq -8(%rbp), %rax         # 加载 this 指针");
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
-                    vtableLabel, base.baseClassName));
+                    vtableLabel, seg.baseClassName));
                 emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOff));
                 emit(std::format("movq %rcx, {}(%rax)     # 重新安装次 _vptr（偏移 {} 处）",
-                    base.offset, base.baseClassName));
+                    seg.offset, seg.baseClassName));
             }
         }
     }
@@ -1533,15 +1530,14 @@ void CodeGen::visit(VarDeclStmt& decl) {
                 emit(std::format("movq %rcx, {}(%rbp)    # 安装主 _vptr 到栈对象",
                     offset));
 
-                // 次 vptr：每个次基类各一个
-                for (auto& base : layout.bases) {
-                    if (base.isPrimary || !base.hasVTable) continue;
-                    uint32_t vptrOffset = base.vtableSegmentOffset + 16;
+                // 次 vptr：每个次表段各一个（含随基类继承来的段）
+                for (auto& seg : layout.vtableSegments) {
+                    uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
                     emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
-                        vtableLabel, base.baseClassName));
+                        vtableLabel, seg.baseClassName));
                     emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
                     emit(std::format("movq %rcx, {}(%rbp)    # 安装次 _vptr（偏移 {} 处）",
-                        offset + static_cast<int>(base.offset), base.baseClassName));
+                        offset + static_cast<int>(seg.offset), seg.baseClassName));
                 }
             }
 
@@ -2729,14 +2725,13 @@ void CodeGen::visit(CallExpr& expr) {
             emit(std::format("leaq {}(%rip), %rcx    # 取 vtable 首地址", vtableLabel));
             emit("addq $16, %rcx              # 跳过 offset-to-top 与 RTTI，指向 vtable[0]");
             emit(std::format("movq %rcx, {}(%rbp)    # 安装主 _vptr 到临时对象", offset));
-            for (auto& base : layout.bases) {
-                if (base.isPrimary || !base.hasVTable) continue;
-                uint32_t vptrOffset = base.vtableSegmentOffset + 16;
+            for (auto& seg : layout.vtableSegments) {
+                uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
-                    vtableLabel, base.baseClassName));
+                    vtableLabel, seg.baseClassName));
                 emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
                 emit(std::format("movq %rcx, {}(%rbp)    # 安装次 _vptr（偏移 {} 处）",
-                    offset + static_cast<int>(base.offset), base.baseClassName));
+                    offset + static_cast<int>(seg.offset), seg.baseClassName));
             }
         }
 
@@ -3210,15 +3205,14 @@ void CodeGen::visit(NewExpr& expr) {
         if (m_classTypes) {
             auto it = m_classTypes->find(expr.className);
             if (it != m_classTypes->end()) {
-                for (auto& base : it->second->classLayout.bases) {
-                    if (base.isPrimary || !base.hasVTable) continue;
-                    uint32_t vptrOffset = base.vtableSegmentOffset + 16;
+                for (auto& seg : it->second->classLayout.vtableSegments) {
+                    uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
                     emit("movq (%rsp), %rax           # 从栈上取回对象指针");
                     emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
-                        vtableLabel, base.baseClassName));
+                        vtableLabel, seg.baseClassName));
                     emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
                     emit(std::format("movq %rcx, {}(%rax)     # 安装次 _vptr（偏移 {} 处）",
-                        base.offset, base.baseClassName));
+                        seg.offset, seg.baseClassName));
                 }
             }
         }
