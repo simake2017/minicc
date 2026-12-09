@@ -1655,7 +1655,7 @@ void SemanticAnalyzer::processNamespaceDecl(NamespaceDeclPtr decl) {
 
     // [basic.namespace]：处理命名空间时进入对应作用域，内部可非限定引用同空间成员。
     std::string savedNs = m_currentNamespace;
-    m_currentNamespace = savedNs.empty()
+    m_currentNamespace = savedNs.empty() // mrd 一开始的时候是空的,是全局ns
         ? decl->name
         : savedNs + "::" + decl->name;
 
@@ -1664,7 +1664,7 @@ void SemanticAnalyzer::processNamespaceDecl(NamespaceDeclPtr decl) {
         switch (innerDecl->kind) {
             case NodeKind::Function: {
                 auto func = std::static_pointer_cast<FunctionDecl>(innerDecl);
-                func->name = m_currentNamespace + "::" + func->name;
+                func->name = m_currentNamespace + "::" + func->name; // mrd 这里已经对于普通的函数设置了全限定名
                 break;
             }
             case NodeKind::Class: {
@@ -2775,7 +2775,7 @@ void SemanticAnalyzer::registerFunction(FuncDeclPtr decl) {
     m_currentClassName = savedClassScope;
 
     std::string fullName = decl->ownerClassName.empty()
-        ? decl->name
+        ? decl->name // mrd 对于普通函数 已经是设置了全限定名
         : decl->ownerClassName + "::" + decl->name;
 
     // ★ 键必须唯一标识一个声明：自由函数用裸名（fullName == name 时已覆盖），
@@ -2784,7 +2784,7 @@ void SemanticAnalyzer::registerFunction(FuncDeclPtr decl) {
     //   于是"类外裸调用成员方法"能被名字表命中，静默发射成员调用（this 未传 ⇒
     //   SIGSEGV，BUGS.md B70）。成员方法的可达路径是类作用域查找，
     //   与 `a.f()` 共用 findMethodInClass（判据单点）。
-    m_functionMap[fullName] = decl;
+    m_functionMap[fullName] = decl; // mrd 全限定名
     m_functions.push_back(decl);
 
     // 设置 mangled name

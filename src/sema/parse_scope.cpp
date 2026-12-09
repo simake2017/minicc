@@ -51,7 +51,7 @@ void ParseScopeTable::enter(ScopeKind kind, const std::string& name) {
     // （clang 的 DeclContext 是累积的）。
     if (kind == ScopeKind::Namespace || kind == ScopeKind::Class) {
         auto it = m_contexts.find(s.path);
-        if (it != m_contexts.end()) s.names = it->second;
+        if (it != m_contexts.end()) s.names = it->second; // mrd 这样做到命名空间累积
     }
     m_stack.push_back(std::move(s));
 }
@@ -67,7 +67,7 @@ void ParseScopeTable::leave() {
     // 键即作用域路径：离开时把本层的名字并进该路径的持久上下文。
     // ★ 用 operator[] 取槽：路径没出现过时它就地建一张空表 —— 这是对的，
     //   刚被判为持久的作用域（命名空间/类）确实存在于该路径上。
-    auto& ctx = m_contexts[s.path];
+    auto& ctx = m_contexts[s.path]; // mrd 会默认创建一个key value
     for (const auto& [name, info] : s.names) {
         auto it = ctx.find(name);
         if (it == ctx.end()) {
