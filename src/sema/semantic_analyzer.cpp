@@ -996,7 +996,7 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                     fps = &ptIt->second->templateParams;
                 }
 
-                for (size_t i = 0; i < type->templateArgs.size(); i++) {
+                for (size_t i = 0; i < type->templateArgs.size(); i++) { //mrd 这里是parseType 的地方，是 parse 实参
                     auto& arg = type->templateArgs[i];
                     //  按 kind 分派（[temp.arg]）：类型实参 → 递归 resolveType
                     // （内层模板 id 也要实例化，如 Box<Box<int>>）；
@@ -5442,7 +5442,7 @@ TypePtr SemanticAnalyzer::getOrInstantiateClass(
     // 常量表达式 NTTP 在计算缓存键前归一化，使 `Buf<2+2>` 与 `Buf<4>` 复用同一实例。
     for (auto& a : templateIdType->templateArgs) {
         if (a.kind != TemplateArgKind::Integral || !a.valueExpr) continue;
-        auto folded = m_constantFolder.evaluateIntegral(a.valueExpr);
+        auto folded = m_constantFolder.evaluateIntegral(a.valueExpr); //mrd 表达式折叠
         if (!folded.has_value()) {
             error(std::format(
                 "non-type template argument is not a constant "
