@@ -310,15 +310,20 @@ void CodeGen::emitVTable(const std::string& className, TypePtr classType) {
         rttiLabel));
 
     // 虚表条目经 vtableEntrySymbol 读取方法声明的 mangledName，与函数定义共享同一符号。
-    for (auto& entry : classType->classLayout.vtableEntries) {
-        emitData(std::format("    .quad {}   # vtable[{}]: 虚函数 {}",
-            asmSymbol(vtableEntrySymbol(entry)), entry.index, vtableEntrySymbol(entry)));
+    // 主表段的槽同样出自「槽距地址点的字节偏移」（N4：不再有槽号，CodeGen 不乘指针宽度）。
+    if (const VTableSegment* primary = classType->classLayout.primarySegment()) {
+        for (auto& entry : primary->entries) {
+            emitData(std::format("    .quad {}   # vtable[+{}]: 虚函数 {}",
+                asmSymbol(vtableEntrySymbol(entry)), entry.addressPointOffset,
+                vtableEntrySymbol(entry)));
+        }
     }
 
     // ── 次表段（secondary vtable segments）──
     // 顺序即 _ZTV 内的物理顺序：直接次基类各一段，随后是随基类继承来的段
     // （段集合由 Sema 的 vtableSegments 给出，CodeGen 不再从 bases 反推）。
     for (auto& seg : classType->classLayout.vtableSegments) {
+        if (seg.isPrimary) continue;
         emitData(std::format("    # ── secondary vtable for '{}' @ offset {} ──",
             seg.baseClassName, seg.offset));
         // offset-to-top 直接取 Sema 回填的调整量（唯一计算点），
@@ -327,21 +332,25 @@ void CodeGen::emitVTable(const std::string& className, TypePtr classType) {
             seg.offsetToTop, seg.offsetToTop, seg.baseClassName));
         emitData(std::format("    .quad {}       # RTTI type_info 指针（次表段的 typeinfo 与主表相同）", rttiLabel));
 
-        // 次表虚函数条目（覆写项填 thunk 地址，非覆写项填基类函数地址）
+        // 次表虚函数条目：调整量非 0 ⇒ 填 thunk 跳板；为 0 ⇒ 直接填目标函数地址。
+        // ★ 判据是【调整量】而非"是否本类覆写"：继承来的段里目标方法属于中间基类时，
+        //   本类并没有覆写，却仍要一次 this 调整（learn/74）。
         for (size_t i = 0; i < seg.entries.size(); ++i) {
             auto& entry = seg.entries[i];
             const std::string sym = vtableEntrySymbol(entry);
-            if (entry.isOverridden && entry.thunkAdjust != 0) {
+            if (entry.thunkAdjust != 0) {
                 // 发射 thunk 跳板（简化 mangling：类名_函数名_thunk偏移）
-                std::string thunkLabel = asmSymbol(std::format("{}_{}_thunk{}",
-                    className, entry.baseFunctionName, -entry.thunkAdjust));
+                std::string thunkLabel = asmSymbol(std::format("{}_{}_thunk{}{}",
+                    className, entry.baseFunctionName,
+                    entry.thunkAdjust < 0 ? "" : "p",
+                    entry.thunkAdjust < 0 ? -entry.thunkAdjust : entry.thunkAdjust));
                 emitThunk(thunkLabel, asmSymbol(sym), entry.thunkAdjust);
-                emitData(std::format("    .quad {}   # secondary[{}]: {}（经 thunk 跳板，this 调整量={}）",
-                    thunkLabel, i, sym, entry.thunkAdjust));
+                emitData(std::format("    .quad {}   # secondary[+{}]: {}（经 thunk 跳板，this 调整量={}）",
+                    thunkLabel, entry.addressPointOffset, sym, entry.thunkAdjust));
             } else {
-                // 未覆写：直接填基类函数地址（调用方传基类 this，无需调整）
-                emitData(std::format("    .quad {}   # secondary[{}]: {}（直接引用基类函数）",
-                    asmSymbol(sym), i, sym));
+                // 无需调整：直接填目标函数地址（调用方传的 this 已指向正确子对象）
+                emitData(std::format("    .quad {}   # secondary[+{}]: {}（直接引用，无需调整）",
+                    asmSymbol(sym), entry.addressPointOffset, sym));
             }
         }
     }
@@ -555,7 +564,8 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
 
             // 次 vptr：每个次表段各一个（含随基类继承来的段），指向对应段
             for (auto& seg : m_currentClassType->classLayout.vtableSegments) {
-                uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
+                if (seg.isPrimary) continue;   // 主表 vptr 由上面单独安装，段集合的首段是主表
+                uint32_t vptrOffset = seg.addressPoint();   // _ZTV 内地址点（表头后 16B）
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
                     vtableLabel, seg.baseClassName));
                 emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
@@ -674,7 +684,8 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
             emit("addq $16, %rcx              # 跳过 offset-to-top 与 RTTI，指向 vtable[0]");
             emit("movq %rcx, (%rax)           # 重新安装主 _vptr（覆盖基类写入的）");
             for (auto& seg : m_currentClassType->classLayout.vtableSegments) {
-                uint32_t vptrOff = seg.vtableSegmentOffset + 16;
+                if (seg.isPrimary) continue;   // 主表 vptr 由上面单独安装，段集合的首段是主表
+                uint32_t vptrOff = seg.addressPoint();   // _ZTV 内地址点
                 emit("movq -8(%rbp), %rax         # 加载 this 指针");
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
                     vtableLabel, seg.baseClassName));
@@ -870,10 +881,12 @@ void CodeGen::emitClassDtorCall(const std::string& className, int rbpOffset) {
     if (m_classTypes) {
         auto it = m_classTypes->find(className);
         if (it != m_classTypes->end()) {
-            for (auto& entry : it->second->classLayout.vtableEntries) {
-                if (isDtorSlot(entry)) {
-                    emitVirtualCall(className, "dtor", {}, entry.index);
-                    return;
+            if (const VTableSegment* primary = it->second->classLayout.primarySegment()) {
+                for (auto& entry : primary->entries) {
+                    if (isDtorSlot(entry)) {
+                        emitVirtualCall(className, "dtor", {}, entry.addressPointOffset);
+                        return;
+                    }
                 }
             }
         }
@@ -1532,7 +1545,8 @@ void CodeGen::visit(VarDeclStmt& decl) {
 
                 // 次 vptr：每个次表段各一个（含随基类继承来的段）
                 for (auto& seg : layout.vtableSegments) {
-                    uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
+                    if (seg.isPrimary) continue;   // 主表 vptr 由上面单独安装，段集合的首段是主表
+                    uint32_t vptrOffset = seg.addressPoint();   // _ZTV 内地址点（表头后 16B）
                     emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
                         vtableLabel, seg.baseClassName));
                     emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
@@ -2157,16 +2171,18 @@ void CodeGen::visit(DeleteStmt& stmt) {
             if (it != m_classTypes->end()) {
                 auto& layout = it->second->classLayout;
                 bool hasVirtualDtor = false;
-                uint32_t dtorIndex = 0;
-                for (auto& entry : layout.vtableEntries) {
-                    if (isDtorSlot(entry)) {
-                        hasVirtualDtor = true;
-                        dtorIndex = entry.index;
-                        break;
+                uint32_t dtorOffset = 0;   // 距地址点的字节偏移（N4：不再是槽号）
+                if (const VTableSegment* primary = layout.primarySegment()) {
+                    for (auto& entry : primary->entries) {
+                        if (isDtorSlot(entry)) {
+                            hasVirtualDtor = true;
+                            dtorOffset = entry.addressPointOffset;
+                            break;
+                        }
                     }
                 }
                 if (hasVirtualDtor) {
-                    emitVirtualCall(className, "dtor", {}, dtorIndex);
+                    emitVirtualCall(className, "dtor", {}, dtorOffset);
                 } else {
                     emit(std::format("callq {}           # 静态调用析构函数",
                         asmSymbol(className + "_dtor")));
@@ -2726,7 +2742,8 @@ void CodeGen::visit(CallExpr& expr) {
             emit("addq $16, %rcx              # 跳过 offset-to-top 与 RTTI，指向 vtable[0]");
             emit(std::format("movq %rcx, {}(%rbp)    # 安装主 _vptr 到临时对象", offset));
             for (auto& seg : layout.vtableSegments) {
-                uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
+                if (seg.isPrimary) continue;   // 主表 vptr 由上面单独安装，段集合的首段是主表
+                uint32_t vptrOffset = seg.addressPoint();   // _ZTV 内地址点（表头后 16B）
                 emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
                     vtableLabel, seg.baseClassName));
                 emit(std::format("addq ${}, %rcx          # 跳过次表头，指向 secondary[0]", vptrOffset));
@@ -2806,8 +2823,13 @@ void CodeGen::visit(CallExpr& expr) {
                 auto it = m_classTypes->find(objType->name);
                 if (it != m_classTypes->end()) {
                     auto& layout = it->second->classLayout;
-                    // 虚表命中依据本次调用已选中的方法声明，使用 Sema 固定的槽索引。
-                    for (auto& entry : layout.vtableEntries) {
+                    // ── 虚表命中：按【调用视角类的主表段】取槽 ──
+                    // 调用视角是 B（`B* pb`）时用 B 自己主表的槽偏移；运行期 B 子对象的
+                    // vptr 指向实际对象里对应的段地址点，段内槽序与 B 主表同序 ⇒ 偏移通用。
+                    // N4：这里是"调用视角 + 槽字节偏移"，不再有槽号，也不乘指针宽度。
+                    const VTableSegment* viewPrimary = layout.primarySegment();
+                    for (auto& entry : viewPrimary ? viewPrimary->entries
+                                                   : std::vector<VTableEntry>{}) {
                         const std::string slotSym = vtableEntrySymbol(entry);
                         bool hit = !mem->resolvedCalleeSymbol.empty()
                             ? slotSym == mem->resolvedCalleeSymbol
@@ -2819,7 +2841,7 @@ void CodeGen::visit(CallExpr& expr) {
                                 sretCall ? "rsi" : "rdi",
                                 sretCall ? "（sret：rdi 让给返回缓冲）" : "（第 0 参数）"));
                             emitVirtualCall(objType->name, mem->memberName,
-                                          expr.arguments, entry.index, sretBuf,
+                                          expr.arguments, entry.addressPointOffset, sretBuf,
                                           entry.method);
                             if (sretCall) {
                                 emit(std::format("leaq {}(%rbp), %rax       # 表达式的值 = 返回缓冲地址",
@@ -2936,19 +2958,20 @@ void CodeGen::visit(CallExpr& expr) {
     }
 }
 
-// 虚调用通过对象 vptr 和编译期槽索引寻找运行时目标。
-// vptr 已指向首方法槽，偏移是 index * 8；不能再次加上两个虚表头槽。
+// 虚调用通过对象 vptr 和 Sema 定稿的【槽字节偏移】寻找运行时目标。
+// vptr 已指向地址点（段表头之后 16B），偏移直接是槽距地址点的字节数；
+// 两个表头槽在地址点之前，不参与这里的加法（N4：CodeGen 不再乘指针宽度）。
 // 入口对象地址须遵守 emitVirtualCall 的 this 约定，sret 调用还需保留隐藏返回指针。
 void CodeGen::emitVirtualCall(
     const std::string& className,
     const std::string& methodName,
     const std::vector<ExprPtr>& args,
-    uint32_t vtableIndex,
+    uint32_t vtableOffset,
     int sretBuf,
     FuncDeclPtr callee) {
 
-    emitComment(std::format("VIRTUAL CALL: {}::{} (vtable[{}])",
-        className, methodName, vtableIndex));
+    emitComment(std::format("VIRTUAL CALL: {}::{} (vtable@+{})",
+        className, methodName, vtableOffset));
 
     //  sret（sretBuf != kNoSretTarget）：隐藏返回缓冲占 rdi ⇒ this 挪到 rsi、
     // 显式实参从 rdx 起。非 sret：this 在 rdi、显式实参从 rsi 起（老口径）。
@@ -2995,13 +3018,12 @@ void CodeGen::emitVirtualCall(
     emit("# ═══ 虚函数调用 (a)：从对象读出 _vptr ═══");
     emit(std::format("movq (%{}), %rax            # 从对象首 8 字节读出 _vptr", thisReg));
 
-    // (b) 从 vtable 中加上 index 偏移量，读出真正的函数地址
-    //     _vptr 已指向 vtable[0]（emitNew/构造函数写入 表首+16），
-    //     所以从 _vptr 起第 index 项 = 偏移 index*8
-    uint32_t vtableOffset = vtableIndex * 8;
+    // (b) 从 vtable 中按槽字节偏移读出真正的函数地址
+    //     _vptr 已指向地址点（emitNew/构造函数写入 段表头+16），
+    //     槽偏移由 Sema 定稿时算好（addressPointOffset），此处直接用作位移。
     emit("# ═══ 虚函数调用 (b)：从 vtable 加载函数地址 ═══");
-    emit(std::format("movq {}(%rax), %rax       # 从 vtable[{}] 读出函数地址（偏移 {}）",
-        vtableOffset, vtableIndex, vtableOffset));
+    emit(std::format("movq {}(%rax), %rax       # 从 vtable 读出函数地址（地址点 + {}）",
+        vtableOffset, vtableOffset));
 
     // (c) 间接跳转到该地址执行
     emit("# ═══ 虚函数调用 (c)：间接跳转到真实函数 ═══");
@@ -3206,7 +3228,8 @@ void CodeGen::visit(NewExpr& expr) {
             auto it = m_classTypes->find(expr.className);
             if (it != m_classTypes->end()) {
                 for (auto& seg : it->second->classLayout.vtableSegments) {
-                    uint32_t vptrOffset = seg.vtableSegmentOffset + 16;
+                    if (seg.isPrimary) continue;   // 主表 vptr 由上面单独安装，段集合的首段是主表
+                    uint32_t vptrOffset = seg.addressPoint();   // _ZTV 内地址点（表头后 16B）
                     emit("movq (%rsp), %rax           # 从栈上取回对象指针");
                     emit(std::format("leaq {}(%rip), %rcx    # 取次表首地址（基类 '{}'）",
                         vtableLabel, seg.baseClassName));

@@ -45,9 +45,11 @@ const VTableSegment* findSegment(const ClassLayout& layout, const std::string& b
     return nullptr;
 }
 
-// 主表里名字为 name 的槽（找不到返回 nullptr）。
+// 主表里名字为 name 的槽（找不到返回 nullptr）。主表 = 段集合的首段（N4）。
 const VTableEntry* findPrimarySlot(const ClassLayout& layout, const std::string& name) {
-    for (auto& entry : layout.vtableEntries)
+    const VTableSegment* primary = layout.primarySegment();
+    if (!primary) return nullptr;
+    for (auto& entry : primary->entries)
         if (entry.baseFunctionName == name) return &entry;
     return nullptr;
 }
@@ -124,13 +126,17 @@ TEST(VTableSegments, OverrideInDerivedKeepsSlotOrder) {
     auto& dLayout = sema->getClassTypes().at("D")->classLayout;
     auto& eLayout = sema->getClassTypes().at("E")->classLayout;
 
-    ASSERT_EQ(dLayout.vtableEntries.size(), eLayout.vtableEntries.size())
+    ASSERT_NE(dLayout.primarySegment(), nullptr);
+    ASSERT_NE(eLayout.primarySegment(), nullptr);
+    ASSERT_EQ(dLayout.primarySegment()->entries.size(),
+              eLayout.primarySegment()->entries.size())
         << "E 没有新虚函数，主表槽数不该变";
     const VTableEntry* dSlot = findPrimarySlot(dLayout, "g");
     const VTableEntry* eSlot = findPrimarySlot(eLayout, "g");
     ASSERT_NE(dSlot, nullptr);
     ASSERT_NE(eSlot, nullptr);
-    EXPECT_EQ(dSlot->index, eSlot->index) << "同一槽在两个类里必须同号";
+    EXPECT_EQ(dSlot->addressPointOffset, eSlot->addressPointOffset)
+        << "同一槽在两个类里必须同一个字节偏移";
     ASSERT_TRUE(eSlot->method != nullptr);
     EXPECT_EQ(eSlot->method->name, "g");
     ASSERT_TRUE(dSlot->method != nullptr);
@@ -156,7 +162,9 @@ TEST(VTableSegments, EmptyDerivedSizeCoversAllSubobjects) {
 }
 
 // =============================================================================
-// ⑥ 单继承没有次表段（判据不能把"有 vptr"当成"有次表"）
+// ⑥ 单继承没有【次】表段（判据不能把"有 vptr"当成"有次表"）
+//   N4 之后段集合的第 0 段恒为主表，所以这里断言的是"只有主表一段"，
+//   而不是"段集合为空"—— 后者是主表还没并进段集合时的旧形态。
 // =============================================================================
 TEST(VTableSegments, SingleInheritanceHasNoSegments) {
     auto sema = analyze(R"(
@@ -164,5 +172,8 @@ TEST(VTableSegments, SingleInheritanceHasNoSegments) {
         struct D : A { int f() { return 2; } };
         int main() { D d; A* pa = &d; return pa->f(); }
     )");
-    EXPECT_TRUE(sema->getClassTypes().at("D")->classLayout.vtableSegments.empty());
+    auto& layout = sema->getClassTypes().at("D")->classLayout;
+    ASSERT_EQ(layout.vtableSegments.size(), 1u) << "单继承只有主表段，没有次表段";
+    EXPECT_TRUE(layout.vtableSegments[0].isPrimary);
+    EXPECT_EQ(layout.vtableSegments[0].baseClassName, "D");
 }

@@ -65,12 +65,13 @@ Compiled compileQuiet(const std::string& src) {
     return out;
 }
 
-// 该类的全部 vtable 槽（主表）
+// 该类的全部 vtable 槽（主表 = 段集合的首段，N4）
 std::vector<const VTableEntry*> slotsOf(const Compiled& c, const std::string& cls) {
     std::vector<const VTableEntry*> out;
     auto it = c.classTypes.find(cls);
     if (it == c.classTypes.end()) return out;
-    for (const auto& e : it->second->classLayout.vtableEntries) out.push_back(&e);
+    if (const VTableSegment* primary = it->second->classLayout.primarySegment())
+        for (const auto& e : primary->entries) out.push_back(&e);
     return out;
 }
 
@@ -205,8 +206,9 @@ public:
 int main() { W w; return w.my_dtor_helper() - 7; }
 )";
     Compiled c = compileQuiet(src);
-    EXPECT_NE(c.asmCode.find("VIRTUAL CALL: W::dtor (vtable[1])"), std::string::npos)
+    // N4 之后虚调用标注的是【距地址点的字节偏移】，槽 1 ⇒ @+8。
+    EXPECT_NE(c.asmCode.find("VIRTUAL CALL: W::dtor (vtable@+8)"), std::string::npos)
         << "析构的虚调用没打在析构槽上 —— 槽位判据退回了子串匹配（BUGS.md B45）";
-    EXPECT_EQ(c.asmCode.find("VIRTUAL CALL: W::dtor (vtable[0])"), std::string::npos)
+    EXPECT_EQ(c.asmCode.find("VIRTUAL CALL: W::dtor (vtable@+0)"), std::string::npos)
         << "析构的虚调用打到了 my_dtor_helper 那个槽上 —— 真正的析构不会被调用";
 }

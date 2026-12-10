@@ -5083,3 +5083,88 @@ vptr ⇒ 正确尺寸 16。局部对象按 `totalSize` 分配（`codegen.cpp:146
 > ★ 三条都是 2026-12-07 由「vtable 里 offset-to-top → class info → entry 的顺序对不对」
 > 这一个问题顺藤查出来的：B80 是**主表缺格**，B81 是**次表不继承**，B82 是**对象尺寸**。
 > 三者根因各自独立、可分批修；`B81` 可观测性最差（要三级继承），`B82` 最危险（静默越界）。
+
+## B83. thunk 调整量按「段偏移取反」算：目标属于中间基类时静默错位（✅ 已修）
+
+- severity: high（★ 静默算错） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`layoutVTableGroup` 的槽循环）、
+  `src/codegen/codegen.cpp`（`emitVTable` 的 thunk 判据）、docs/learn/74
+
+```cpp
+struct A { int a; virtual int f() { return a; } };
+struct B { int b; virtual int h() { return b; } };
+struct D : B, A { int d; int f() { return d; } };   // D 覆写 A::f ⇒ A 段里是 D::f（带 thunk）
+struct Y { int y; virtual int g() { return y; } };
+struct E : Y, D { };                                 // Y 主基类，D 次基类
+int main() { E e; e.d = 3; A* pa = &e; return pa->f(); }
+```
+
+| 实现 | 结果 |
+|---|---|
+| clang++-18 | rc=**3** |
+| minicc（修前 / 修后） | rc=**88** / rc=**3** |
+
+**根因**：`injectVTableAndRTTI` 里
+
+```cpp
+entry.thunkAdjust = seg.offsetToTop;   // == -(段子对象偏移)
+```
+
+这个式子等价于假定「thunk 的目标方法属于**本类**」。当目标属于**中间基类**时就不成立：
+`E` 的 A 段里装的是 `D::f`（E 没覆写，槽照抄 D 的段），
+调用方经 `A*` 传 `&E+32`，而 `D::f` 要的是 `&E+16` ⇒ 调整量应为 `-16`；
+旧式给出 `-32`，`this` 落到 Y 子对象上，读到的是别的字节。
+
+形态特征与 learn/70 同源：调整量的"定义"与"算式"各说各话 —— 定义是
+「目标子对象 − 调用子对象」，算式却写成了「−调用子对象」。
+
+**修法**：通用式 `thunkAdjust = targetSubobjectOffset - seg.offset`，
+目标子对象的定位**沿段所代表的子对象走**（三条分支：本类 / 段代表类的祖先链 /
+继承段的 owner 侧），不借全局"先到先得"偏移表 —— 否则菱形下 `Diamond : P, Q`
+的 Q 段会把槽目标解析成 P 链上的那个 X，凭空发出一颗 `-16` 的 thunk。
+判据收敛到 `layoutVTableGroup` 一处；CodeGen 的 thunk 判据也从
+`isOverridden && thunkAdjust != 0` 收成 `thunkAdjust != 0`（继承段的槽可能
+"本类没覆写但仍需一次调整"）。
+
+**验证**：单测 `ClassLayoutFinalize.*` **9 例**（含 `ThunkUsesTargetSubobject`、
+`DiamondSegmentUsesOwnSubobject`）+ 集成 mi_17（rc=55）/ mi_18（rc=231），双对拍 clang；
+突变验证 **5/5** 两侧全红（`tools/verify-layout-finalize-mutations.py`）。
+ctest 530 → **539**；集成 200 → **202** 份；既有基线 **168 份日志漂移、33 份汇编漂移，
+rc 与运行输出 0 份变化**（对齐修复让子对象偏移收紧，见 B84）。
+
+★ **边界**：虚继承的 thunk（vbase 偏移是运行期量）／协变返回的返回调整（B65 同族）／
+菱形下 RTTI 与子对象偏移表仍"先到先得"。
+
+---
+
+## B84. 基类摆放与字段起点两处硬编码 8 字节对齐：对象多出填充（✅ 已修）
+
+- severity: medium（静默偏差，无运行症状） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`placeBaseSubobjects` / `layoutFields`）、docs/learn/74
+
+```cpp
+struct X { int x; };  struct Y { int y; };  struct Z : X, Y { int z; };
+```
+
+| 实现 | 偏移 | sizeof |
+|---|---|---|
+| clang++-18 | `0 / 4 / 8` | 12 |
+| minicc（修前） | `0 / 8 / 16` | 20 |
+| minicc（修后） | `0 / 4 / 8` | 12 |
+
+**根因**：两处写死 `alignTo(..., 8)` —— `[relocate]` 摆基类子对象、`computeClassLayout`
+定自身字段起点。`[basic.align]` 要求按**子对象自身**对齐（X/Y 的对齐都是 4）。
+
+**为什么难发现**：字段偏移与字段读取出自同一份布局，自洽 ⇒ 程序照跑、运行值一模一样。
+只有与 clang 比偏移/尺寸才显形 —— 这也是本批突变脚本对「对齐」类突变改用
+**布局产物**做观测点的原因（运行 rc 抓不到）。
+
+**修法**：基类按 `基类的 classLayout.alignment` 摆；字段起点那行 `alignTo(x, 8)` 直接删
+（每个字段本来就按自身对齐继续）。`ClassLayout` 新增 `alignment`，日志与 `--dump-layout`
+都打印；`verifyVTableGroup` 顺带断言 vptr 写入范围。
+
+**验证**：单测 `ClassLayoutFinalize.AlignmentMatchesClang / PrimaryBaseDeclaredSecond /
+SelfPolymorphicWithoutPolyBase`；集成 mi_17（rc=55，双对拍 clang）；
+突变 2 条（基类/字段各自退回 8）单测红且布局产物里的偏移行消失。
+
+★ **边界**：EBO、基类尾部填充复用未做；`sizeof` / `alignof` 语法层仍无（L1 批）。

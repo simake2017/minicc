@@ -645,14 +645,17 @@ int main(int argc, char* argv[]) {
         // 打印类的内存布局
         for (auto& [name, type] : classTypes) {
             std::cout << std::format("\n  Class '{}' layout:\n", name);
-            std::cout << std::format("    Total size: {} bytes\n",
-                type->classLayout.totalSize);
+            std::cout << std::format("    Total size: {} bytes, alignment: {} byte(s)\n",
+                type->classLayout.totalSize, type->classLayout.alignment);
             if (type->classLayout.hasVTable) {
                 std::cout << "    Has vtable: YES\n";
                 std::cout << std::format("    _vptr at offset 0 (8 bytes, hidden)\n");
-                for (auto& entry : type->classLayout.vtableEntries) {
-                    std::cout << std::format(
-                        "    vtable[{}]: {}\n", entry.index, vtableEntrySymbol(entry));
+                // 主表段 = 段集合首段（N4），槽以距地址点的字节偏移标注
+                if (const VTableSegment* primary = type->classLayout.primarySegment()) {
+                    for (auto& entry : primary->entries) {
+                        std::cout << std::format("    vtable[@+{}]: {}\n",
+                            entry.addressPointOffset, vtableEntrySymbol(entry));
+                    }
                 }
                 std::cout << std::format("    RTTI: {} (at vtable[-1])\n",
                     type->classLayout.rttiMangledName);

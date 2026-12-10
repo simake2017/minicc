@@ -113,17 +113,23 @@ inline std::string unqualifiedName(const std::string& qualified) {
 struct VTableEntry {
     // 仅前置声明 FunctionDecl，保持 ast.h → type.h 单向依赖。
     std::shared_ptr<FunctionDecl> method;
-    uint32_t    index   = 0;     // 在 vtable 中的索引（0-based）
     bool        isOverridden = false;
     std::string baseFunctionName; // 原始方法名（override 检测用；析构统一记作 "dtor"）
     // 槽位身份由方法名和形参类型链共同确定，与成员查找共用 paramTypeChain。
     // 例：f() 与 f(int) 不占同一槽；零参签名为空串。
     std::string signature;
+    // 槽距【地址点】的字节偏移（= 槽序 × 8）。
+    // ★ 这是 CodeGen 唯一需要的定位量：`movq OFF(%rax), %rax` 直接用它，
+    //   不再由槽号乘指针宽度现算（N4「移除槽号乘指针宽度」）。
+    uint32_t    addressPointOffset = 0;
+    // 目标方法所属子对象在完整对象内的偏移（thunk 通用式的被减数）。
+    // 例：E : Y, D 的 A 段里填 D::f ⇒ 目标是 D 子对象（offset 16）。
+    int         targetSubobjectOffset = 0;
     // 多继承 thunk 调整量（[class.mi] + Itanium ABI 2.4）：
-    // 非 0 时，本槽位不能直接填函数地址，而要填一个跳板（thunk）——
-    // 跳板先把 this 加上 vptr[-2]（offset-to-top）归顶，再跳真实函数。
-    // 仅出现在【次表的覆写槽】：基类自己的函数期待基类 this（调用方
-    // 本来就传基类指针），无需调整；覆写函数期待最派生类 this，才要调整。
+    // 非 0 时，本槽位不能直接填函数地址，而要填一个跳板（thunk）。
+    // 通用式 = targetSubobjectOffset - 段子对象偏移（learn/74）：
+    //   槽的目标方法属于【本类】⇒ 0 - 段偏移；
+    //   目标方法属于【中间基类】⇒ 两者不等，差就是跳板要加的量。
     int         thunkAdjust = 0;
 };
 
@@ -158,14 +164,23 @@ struct BaseSubobject {
 // 早先把次表槽位挂在 BaseSubobject::entries 上，只能表达第一种：第二种整段丢失，
 // 经 B* 的虚派发在 E 上找不到 B 段（BUGS.md B81，静态错答 + SIGSEGV）。
 struct VTableSegment {
-    std::string baseClassName;         // 段对应的基类（登记名）
+    // 第 0 段即主表（N4：主表不再是独立表示，它就是段集合的第一段）。
+    // 【为什么】主表与次表在 Itanium §2.5.2 里本来就是同一种东西 ——
+    //   "vtable group" 里的一个段，只是主表的 offset-to-top 恒 0。
+    //   早先主表独走 vtableEntries、次表走 vtableSegments，两套表示各自寻址，
+    //   CodeGen 里"槽号乘 8"只对主表成立、次表另算段内偏移 —— 同一条规则两份实现。
+    bool        isPrimary    = false;
+    std::string baseClassName;         // 段归属的类（登记名；主表 = 本类）
     std::string ownerBaseName;         // 空 = 本类的直接次基类；否则段随该直接基类继承而来
     uint32_t    offsetInOwner    = 0;  // 属 ownerBaseName 时，子对象在 owner 内的偏移
-    uint32_t    offset           = 0;  // 子对象在完整对象中的偏移（[relocate] 唯一填）
-    int         offsetToTop      = 0;  // = -offset；次表头与 thunk 立即数的同一来源
-    uint32_t    vtableSegmentOffset = 0;  // 段在 _ZTV 符号内的字节偏移
-                                          //（vptr = &_ZTV + 段偏移 + 16）
-    std::vector<VTableEntry> entries;  // 槽位；覆写槽的 thunkAdjust 由 [relocate] 统一填
+    uint32_t    offset           = 0;  // 子对象在完整对象中的偏移 == 对象内 vptr 写入偏移
+    int         offsetToTop      = 0;  // = -offset；段表头与 thunk 的同一来源
+    uint32_t    vtableSegmentOffset = 0;  // 段表头在 _ZTV 符号内的字节偏移
+    std::vector<VTableEntry> entries;  // 槽位；addressPointOffset/thunkAdjust 由 finalize 填
+
+    // 地址点 = 段表头之后 16 字节（跳过 offset-to-top 与 type_info 指针），
+    // 也就是 vptr 指向的位置。虚调用读槽的位移一律相对它算。
+    uint32_t addressPoint() const { return vtableSegmentOffset + 16; }
 };
 
 // 模板实参按种类保存，对应 clang/AST/TemplateBase.h: TemplateArgument。
@@ -235,18 +250,44 @@ struct TemplateArg {
 struct ClassLayout {
     std::string              className;
     uint32_t                 totalSize   = 0;    // 整个对象的字节大小
+    // [basic.align]：类自身的对齐要求 = 成员与基类 align 的递归最大值（封顶 8）。
+    // 对象尺寸按它补齐；摆放基类/字段时也读它（N4「记录最终大小和对齐」）。
+    uint32_t                 alignment   = 1;
     bool                     hasVTable   = false; // 是否有虚函数表
     std::vector<FieldInfo>   fields;             // 所有字段（含继承的，名字已限定）
-    std::vector<VTableEntry> vtableEntries;      // 主虚表条目（主基类槽位合并结果）
-    // 次表段：直接次基类各一段 + 基类 _ZTV 里继承来的段（顺序即 _ZTV 内的物理顺序）。
-    // 主表段不在这里 —— 它由 vtableEntries + 固定表头隐式构成。
+    // 虚表组（Itanium §2.5.2）：第 0 段 = 主表，其后为次表段。
+    // 顺序即 _ZTV 内的物理顺序；主表段的 offset-to-top 恒 0。
+    // ★ 这是虚表的【唯一】表示：早先另有一个 ClassLayout::vtableEntries 走主表、
+    //   由 CodeGen 分两路消费（N4 收成一套）。
     std::vector<VTableSegment> vtableSegments;
+
+    // 本类主表段（hasVTable 时即 vtableSegments 的第 0 段）。
+    const VTableSegment* primarySegment() const {
+        return (!vtableSegments.empty() && vtableSegments[0].isPrimary)
+            ? &vtableSegments[0] : nullptr;
+    }
 
     // 多继承扩展（[class.mi]）：全部基类子对象（含单继承的 0/1 个）。
     // 单继承时 = {一个元素, offset=0, isPrimary=true}，行为退化为原实现。
     // CodeGen 依据它：① 摆放对象内各 _vptr；② 发射次表与 thunk；
     // ③ 上/下转型的指针调整量；④ RTTI 的基类数组（typeinfo + 偏移）。
     std::vector<BaseSubobject> bases;
+
+    // 祖先子对象偏移表：登记名 → 该子对象在【本对象】内的偏移（本类自身记 0）。
+    // 【为什么单列一张表】thunk 的通用式要问"目标方法所属的那个子对象在哪"，
+    //   而目标方法常常属于【间接】基类（E : Y, D 的段里填的是 D::f，D 是直接基类；
+    //   再深一层就是间接的）。只读 bases（直接基类）答不出间接基类，早先于是退回
+    //   "-段偏移"，在中间基类情形下静默算错（learn/74 的探针：rc 88 vs clang 3）。
+    // 对照 clang：clang/AST/ASTRecordLayout.h:getBaseClassOffset 递归整棵基类链。
+    std::vector<std::pair<std::string, uint32_t>> subobjectOffsets;
+
+    // 查祖先子对象偏移；本类自身恒 0。查不到返回 nullptr（调用方必须拒收，不许兜底取 0）。
+    const uint32_t* findSubobjectOffset(const std::string& name) const {
+        if (name == className) { static const uint32_t zero = 0; return &zero; }
+        for (const auto& [cls, off] : subobjectOffsets)
+            if (cls == name) return &off;
+        return nullptr;
+    }
 
     // vtable 槽位 -1：RTTI type_info 指针（位于 vtable 起始地址的前一个指针位置）
     // 在汇编层面：vtable[-1] = type_info_address

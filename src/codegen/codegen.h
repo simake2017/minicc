@@ -285,7 +285,7 @@ private:
     void emitVirtualCall(const std::string& className,
                          const std::string& methodName,
                          const std::vector<ExprPtr>& args,
-                         uint32_t vtableIndex,
+                         uint32_t vtableOffset,
                          int sretBuf = kNoSretTarget,
                          FuncDeclPtr callee = nullptr);
 

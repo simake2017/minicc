@@ -41,6 +41,35 @@
 
 ### 最近批次（完整记录）
 
+✅ **对象布局与虚表组统一定稿已完成（TODO §N4，BUGS.md B83/B84，docs/learn/74）** ——
+★ 起点是用户点名「昨天提交的 TODO 实现一下」= TODO.md §N4 四条。落地时先跑两个探针，
+**两条都实测确认**：① `E : Y, D` 经 `A*` 调覆写函数 clang rc=**3** / minicc **88**（thunk 调整量
+按「段偏移取反」算，目标属于**中间基类**时 this 落到 Y 子对象）；② `Z : X, Y {int z;}` 偏移
+clang `0/4/8`、sizeof 12 / minicc `0/8/16`、20（基类摆放与字段起点两处 `alignTo(...,8)`）。
+① **两个结构收口**：`ClassLayout::vtableEntries` **删除**，主表 = `vtableSegments[0]`
+（`isPrimary`）——「主表与次表在 Itanium §2.5.2 里本来就是同一种东西：vtable group 里的段」；
+`VTableEntry::index` 换成 **`addressPointOffset`**（距地址点的字节偏移），CodeGen 不再乘指针宽度。
+② **一次定稿**：`computeClassLayout` + `injectVTableAndRTTI` 合并成 `finalizeClassLayout`，
+内部分四步（摆子对象 / 摆字段算 size+alignment / 排虚表组填槽与 thunk / 三条自检）；
+`[relocate]` 整段搬进第①步（信息收集与偏移落笔分开）。新增 `ClassLayout::alignment`
+与祖先偏移表 `subobjectOffsets`；`verifyVTableGroup` 断言 vptr 写入范围 / 地址点 / 槽序。
+③ **thunk 通用式**：`thunkAdjust = 目标子对象偏移 − 段偏移`，目标**沿段所代表的子对象**定位
+（本类 / 段代表类的祖先链 / 继承段的 owner 侧三支）—— 不能用全局"先到先得"表：
+菱形下 `Diamond : P, Q` 的 Q 段会解析成 P 链上的 X，凭空多一颗 -16 的 thunk（单测钉住）。
+④ **clang 对照**：`RecordLayoutBuilder::LayoutBase/LayoutFields/FinishLayout`（布局一次建完）/
+`ASTRecordLayout::getBaseClassOffset` / `ItaniumVTableBuilder::LayoutPrimary`（主表也是段）/
+`CodeGenFunction::EmitThunk`。
+测试 `ClassLayoutFinalize.*` **9 例** + 集成 mi_17（rc=**55**：对齐 + 主基类声明在第二位 +
+自有 vptr）/ mi_18（rc=**231**：中间基类 thunk，★ 覆写函数**读字段**）双对拍 clang；
+突变 **5/5** 两侧全红（`tools/verify-layout-finalize-mutations.py`；★ **对齐类突变运行 rc 抓不到**
+—— 布局自洽，只能观测**布局产物**的偏移行；m3 的突变点必须放 CodeGen 读取侧，放 Sema 会被
+`verifyVTableGroup` 当场拒收、编译失败不算行为证据）。
+ctest 530 → **539**；集成 200 → **202** 份；既有基线 **168 份日志漂移 / 33 份汇编漂移，
+rc 与运行输出 0 份变化**（对齐收紧使子对象偏移变小，已重刷）。文档 docs/learn/74 +
+BUGS.md B83（thunk 静默错位）/ B84（硬编码 8 对齐）。
+★ **边界**：虚继承 vbase 偏移 / 构造期虚表 / 协变返回双调整 / EBO / 基类尾部填充复用 /
+`sizeof`·`alignof` 语法（L1 批）/ 菱形下 RTTI 与偏移表仍"先到先得"。
+
 ✅ **多继承虚表与 Itanium ABI 对齐已完成（BUGS.md B80/B81/B82，docs/learn/73）** ——
 ★ 起点是用户指着 `semantic_analyzer.cpp:2557`（`computeClassLayout` 上方）问的那句
 「**布局的时候要按我说的把 vtable entry 放到 layout 里么？昨天说了不符合 Itanium 规则，有修改吗**」
@@ -283,6 +312,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 
 | 64 | 全局类对象完整存储与地址表示（BUGS.md B50） | learn/72 ｜ B50 ｜ tests×4 |
 | 65 | 多继承虚表与 Itanium ABI 对齐（BUGS.md B80/B81/B82） | learn/73 ｜ B80/B81/B82 ｜ tests×4 |
+| 66 | 对象布局与虚表组统一定稿（TODO §N4，BUGS.md B83/B84） | learn/74 ｜ B83/B84 ｜ tests×3 |
 
 ### 交接状态
 

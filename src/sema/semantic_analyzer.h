@@ -690,11 +690,19 @@ private:
     TypePtr inferConditional(ConditionalExpr& expr);
     TypePtr inferComma(CommaExpr& expr);
 
-    // ── 类内存布局计算 ──
-    // 逐字段对齐排布，算 offset/size/totalSize（_vptr 恒在偏移 0）
-    void computeClassLayout(ClassDeclPtr decl);
-    // 生成 RTTI 符号名(_ZTI 风格)并固化 vtable 槽位索引
-    void injectVTableAndRTTI(TypePtr classType);
+    // ── 类内存布局与虚表组：一次定稿（N4）──
+    // 【唯一入口】一个类的对象布局与虚表组在这里一次算完，之后不再有任何地方
+    //   补写偏移。分成五个步骤只为可读，落笔点仍是这一处：
+    //   ① placeBaseSubobjects 摆基类子对象（主基类占 0，其余按各自对齐）
+    //   ② layoutFields        摆自身字段、算 totalSize 与 alignment
+    //   ③ layoutVTableGroup   排虚表组（第 0 段 = 主表）、填槽偏移与 thunk 调整量
+    //   ④ verifyVTableGroup   自检 vptr 写入范围 / 地址点 / 槽序
+    //   primaryEntries 是方法循环裁定完的主表槽（过渡值，进入即落进第 0 段）。
+    void finalizeClassLayout(ClassDeclPtr decl, std::vector<VTableEntry>& primaryEntries);
+    void placeBaseSubobjects(ClassDeclPtr decl);
+    void layoutFields(ClassDeclPtr decl);
+    void layoutVTableGroup(ClassDeclPtr decl, std::vector<VTableEntry>& primaryEntries);
+    void verifyVTableGroup(ClassDeclPtr decl);
     // 向上取整到 alignment 的倍数：alignTo(12,8)=16
     uint32_t alignTo(uint32_t offset, uint32_t alignment);
     // 类型的对齐要求（字节），对照 clang Context.getTypeInfoInChars().Align：
