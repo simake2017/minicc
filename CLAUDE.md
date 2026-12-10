@@ -41,6 +41,72 @@
 
 ### 最近批次（完整记录）
 
+✅ **布尔/字符字面量作 NTTP 常量表达式已完成（BUGS.md B86，docs/learn/76）** ——
+★ 起点是 `git pull` 后用户要看的 **TODO.md O 组**（远端 2026-12-07 实测登记），
+第 1+2 条正是上一批（learn/75）同一函数的邻居：上批只覆盖「**名字**开头」，
+`KwTrue/KwFalse` 与 `CharLiteral` 两支仍是光秃秃的字面量分支。
+① **两层病灶**（只修一层都不可观测）：**语法层** —— 四支字面量分支里只有
+`-IntLiteral`/`IntLiteral` 带 `isExprContinuation` 前瞻，`true` 被当成整个实参吃下、
+`+ 1` 让 `expect('>')` 失败 ⇒ 整条声明退回比较链 ⇒ 报 `use of undeclared identifier 'K'`；
+**求值层** —— 即便放行，`foldNode` 的 Binary/Unary 只认 `NodeKind::IntLiteral`，
+`BoolLiteral`/`CharLiteral` 折不出来 ⇒ 报「不是常量表达式」。
+② **修法**：两支补齐同款前瞻（判据仍是那一条「后面还接着运算符吗」）；
+折叠输入面收成 `literalValue(ExprPtr) -> optional<IntegralValue>`，Int/Bool/Char 三选一
+（v1 只返回值；同日做 O 组第 3 条时改成「值 + 形态」，见 ⑤）。
+③ **裸字面量不动**：`K<true>` / `K<'a'>` 无运算符跟随 ⇒ 前瞻不触发 ⇒ 仍走专用分支
+（形态 bool/char，Itanium 编码 `Lb1E`/`Lc97E` ≠ `Li1E`）—— 这是零漂移的前提。
+④ **clang 对照**：clang 没有「字面量专用分支」，`K<true>` 与 `K<true + 1>` 都走
+`ParseConstantExpressionInExprEvalContext`，形态由 `ExprConstant` 的 APValue 定；
+本仓保留专用分支是因为裸字面量的**形态**要在 parser 层进实例键。
+测试 `ConstFoldLiterals.*` **7 例**（bool 参与算术 / char 参与算术 / 逻辑折成 bool /
+三元选边 / 裸字面量仍走专用分支 / 结果形态随 usual arithmetic conversions / int 运算仍 int）+ 集成 tmpl_82（rc=**191**，六形态合一）+ tmpl_83（rc=**43**），双对拍 clang。
+突变 **4/4** 两侧全红（`tools/verify-nttp-literal-expr-mutations.py`：前瞻退场 ⇒
+诊断回落成 `use of undeclared identifier 'K'`（'has-not' 模式，★ 突变后合法程序被拒、
+运行 rc 无从谈起）/ 布尔取值取反 ⇒ rc **172** / 字符取值整体 +1 ⇒ rc **193**）。
+ctest 546 → **553**；集成 204 → **206** 份，**既有 204 份逐字节零漂移**。
+⑤ **同日续做 O 组第 3 条**（learn/76 v2）：折叠器造结果字面量不传 `literalType` ⇒ 形态退回 int，
+`template<auto N>` 下 `A<4L + 1>` 与 `A<5>` **撞同一实例键**（clang 是 long 5 / int 5 两个特化）。
+修法：`literalValue` 返回「值 + 形态」，Binary 结果按 `usualArithType` 取宽（bool/char 提升为 int，
+long 家族压过 int），一元负号不改形态。★ **值一样、身份不同**的错误 —— 运行 rc 抓不到（5 还是 5），
+观测点只能是日志里的推导类型（突变 `folded-type-dropped` 因此必须用 'has' 模式；
+★ 第一版脚本把 'has' 落到 'run' 分支，`43 == "'N' := long"` 恒假 ⇒ **假通过**，补分支才抓住）。
+补 2 单测 + 集成 tmpl_83（rc=**43**）。文件 docs/learn/76 + BUGS.md B86 + TODO.md O 组第 1/2/3 条划线。
+★ **边界**：形态只分两级（int / long 家族，`unsigned long` 与 `long` 未区分）/ 一元 `!true`·`-'a'` 不折 /
+短路常量消除未做（O 组第 5 条）/ `K<'a' < 'b'>` 仍失败（O 组第 7 条，
+`isExprContinuation` 刻意不含 `Less/Greater`）。
+
+✅ **模板实参的类型/表达式分界已完成（BUGS.md B85，docs/learn/75）** ——
+★ 起点是用户指着 `parser.cpp:568`（「负号 + 整数字面量」那个特例）问的
+「**这个地方如果参数是 var 或者函数调用呢**」，紧接着追问「比如 Box<a>、Box<foo()>」。
+实测三档：`Box<a>` 能过（Sema 事后用常量表重解兜住）、`Box<a + 1>` / `Box<foo()>` **全灭**
+且诊断是 `use of undeclared identifier 'Box'`（指在 `Box` 上，完全不提实参）。
+① **病灶**：表达式入口只有三个特例（`(` 开头 / `!` 开头 / 字面量后跟运算符），
+**名字开头一律 `TemplateArg::ofType(parseType())` 且无试探回退**：`a` 被吃成类型名后
+停在 `+`，`expect('>')` 当场失败 ⇒ 异常冲出实参表、被上层「声明 vs 表达式」的试探捕获
+⇒ 整条 `Box<a + 1> b;` 退化成比较链 ⇒ 报 `Box` 未声明。
+② **判据**：从「第一个 token 是什么」改成「**试探结束位置**」—— 试探 `parseType()`，
+成功且停在 `,`/`>` 上才算这一位读成类型，否则 `TokenCheckpoint` 整条回滚落常量表达式。
+[temp.arg]/2 的「歧义解为 type-id」只在**两边都读得通**时生效，`a + 1` 根本不是 type-id。
+③ **零漂移的关键**：`Box<a>` 的 `a` 后面就是 `>` ⇒ 试探成功 ⇒ 仍走老路（Sema 的裸名重解
+那段**不动**）⇒ 既有 202 份基线逐字节不变。代价是记账：同一语义有两条产生路径，
+将来若按 clang 的 `isCXXTypeId` 把判定整体搬进 parser，可一次性删掉 Sema 的猜测并刷基线。
+④ **clang 对照**：`Parser::ParseTemplateArgument`（三段试探：`isCXXTypeId` → template-template
+→ **常量表达式兜底**）/ `TentativeParsingAction`（⇒ 本仓 `TokenCheckpoint`）。
+测试 `TemplateArgExpression.*` **7 例**（旧路径不动 / 新路径成值实参 / 试探日志消失 /
+负号+名字 / 调用走到常量求值 / 嵌套 / 两写法同实例）+ 集成 tmpl_80（rc=**70**，四形态合一，
+双对拍 clang）/ tmpl_81（rc=1，诊断 `non-type template argument is not a constant expression`，
+★ 该项进 CMakeLists 的 `ITEST_EXCLUDES`：clang 接受、minicc 尚未支持）。
+突变 **3/3** 两侧全红（`tools/verify-template-arg-expr-mutations.py`：后缀判据退场 ⇒ 诊断回落 /
+求值失败退化成 0 ⇒ `Box<foo()` 静默变成 `Box_0`、rc 1→0 / 回滚保留试探日志 ⇒ 幽灵行。
+★ `has` / `has-not` / `run` 三种观测模式并存 —— 前两者的突变结果是「合法程序被拒」
+或「日志多两行」，运行 rc 抓不到；★ 脚本必须**剔掉预处理器的 `[src-line]` 回显**，
+否则测试文件头注释里逐字写着的期望文案会让 `has` 永远命中）。
+ctest 539 → **546**；集成 202 → **204** 份，**既有 202 份逐字节零漂移**。文档 docs/learn/75 +
+BUGS.md B85。
+★ **边界**：constexpr 函数调用求值未做（`Box<foo()` 只到「不是常量表达式」，求值器只认
+Binary/Unary/Conditional/Comma/常量变量）/ 诊断位置 `1:1`（`Type`·`TemplateArg` 无 location
+字段）/ `Box<a > b>` 仍按类型读（要比较就加括号）。
+
 ✅ **对象布局与虚表组统一定稿已完成（TODO §N4，BUGS.md B83/B84，docs/learn/74）** ——
 ★ 起点是用户点名「昨天提交的 TODO 实现一下」= TODO.md §N4 四条。落地时先跑两个探针，
 **两条都实测确认**：① `E : Y, D` 经 `A*` 调覆写函数 clang rc=**3** / minicc **88**（thunk 调整量
@@ -242,7 +308,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 种子只灌"引入作用域的名字"（别名、枚举项、成员名不进表）／基类名仍无独立 `location`／
 命名空间内写**裸名**调自由函数仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-### 历史批次索引（65 批 → 产物指针）
+### 历史批次索引（68 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -313,6 +379,8 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 64 | 全局类对象完整存储与地址表示（BUGS.md B50） | learn/72 ｜ B50 ｜ tests×4 |
 | 65 | 多继承虚表与 Itanium ABI 对齐（BUGS.md B80/B81/B82） | learn/73 ｜ B80/B81/B82 ｜ tests×4 |
 | 66 | 对象布局与虚表组统一定稿（TODO §N4，BUGS.md B83/B84） | learn/74 ｜ B83/B84 ｜ tests×3 |
+| 67 | 模板实参的类型/表达式分界（BUGS.md B85） | learn/75 ｜ B85 ｜ tests×3 |
+| 68 | 布尔/字符字面量作 NTTP 常量表达式（BUGS.md B86） | learn/76 ｜ B86 ｜ tests×3 |
 
 ### 交接状态
 

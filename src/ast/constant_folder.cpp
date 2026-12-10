@@ -95,6 +95,48 @@ std::optional<int64_t> ConstantFolder::tryBinary(BinaryOp op, int64_t l, int64_t
     return std::nullopt;
 }
 
+// 字面量 → (值, 形态)；非字面量返回 nullopt。
+// 三种字面量都算常量：`true + 1` 与 `'A' + 1` 在 [expr.const] 下与 `4 + 1` 同性质。
+// 形态：IntLiteral 用后缀决定的 literalType（未标注按 int，[lex.icon]），
+// Bool/Char 是各自类型 —— 参与算术前由 usualArithType 统一提升。
+// 只认 IntLiteral 会让 `K<true + 1>` 在求值器这一层落空（TODO.md O 组第 2 条）；
+// 只返回值不返形态会让 `K<4L + 1>` 与 `K<5>` 合并成同一实例（O 组第 3 条）。
+static std::optional<ConstantFolder::IntegralValue> literalValue(const ExprPtr& e) {
+    using IV = ConstantFolder::IntegralValue;
+    if (!e) return std::nullopt;
+    switch (e->kind) {
+        case NodeKind::IntLiteral: {
+            auto& lit = static_cast<IntLiteralExpr&>(*e);
+            return IV{lit.value, lit.literalType ? lit.literalType : Type::makeInt()};
+        }
+        case NodeKind::BoolLiteral:
+            return IV{static_cast<BoolLiteralExpr&>(*e).value ? 1 : 0, Type::makeBool()};
+        case NodeKind::CharLiteral:
+            return IV{static_cast<CharLiteralExpr&>(*e).value, Type::makeChar()};
+        default:
+            return std::nullopt;
+    }
+}
+
+// [expr.arith.conv]/1 的整型分支（简化版）：bool/char/short 先按 [conv.prom]/2,6
+// 提升为 int，再取较宽者。本项目只需区分「long 家族」与「int」两级。
+// demo：usualArithType(long, int) ⇒ long（`4L + 1` 的形态是 long，不是 int）
+//       usualArithType(char, int) ⇒ int （`'A' + 1` 提升后就是 int）
+static TypePtr usualArithType(const TypePtr& l, const TypePtr& r) {
+    const auto isWide = [](const TypePtr& t) {
+        if (!t) return false;
+        switch (t->kind) {
+            case TypeKind::Long:     case TypeKind::ULong:
+            case TypeKind::LongLong: case TypeKind::ULongLong:
+                return true;
+            default:
+                return false;
+        }
+    };
+    if (isWide(l) || isWide(r)) return Type::makeLong();
+    return Type::makeInt();
+}
+
 // ── 递归折叠 ──────────────────────────────────────────────────────────────────
 ExprPtr ConstantFolder::foldNode(ExprPtr expr) {
     if (!expr) return nullptr;
@@ -110,18 +152,18 @@ ExprPtr ConstantFolder::foldNode(ExprPtr expr) {
             b.left = std::move(l);
             b.right = std::move(r);
 
-            auto* li = (b.left && b.left->kind == NodeKind::IntLiteral)
-                           ? &static_cast<IntLiteralExpr&>(*b.left) : nullptr;
-            auto* ri = (b.right && b.right->kind == NodeKind::IntLiteral)
-                           ? &static_cast<IntLiteralExpr&>(*b.right) : nullptr;
-            if (li && ri) {
-                if (auto v = tryBinary(b.op, li->value, ri->value)) {
-                    // 比较/逻辑运算的产物是 bool 字面量，算术的是 int 字面量
+            auto lhs = literalValue(b.left);
+            auto rhs = literalValue(b.right);
+            if (lhs && rhs) {
+                if (auto v = tryBinary(b.op, lhs->value, rhs->value)) {
+                    // 比较/逻辑运算的产物是 bool 字面量，算术的是整型字面量；
+                    // 算术结果的形态按 usual arithmetic conversions 取，不能一律 int。
                     const bool isBool = (b.op >= BinaryOp::Eq && b.op <= BinaryOp::Or);
                     std::cout << std::format("  [fold] {} → {}\n",
                                              describe(expr), *v);
                     if (isBool) return std::make_shared<BoolLiteralExpr>(*v != 0);
-                    return std::make_shared<IntLiteralExpr>(*v);
+                    return std::make_shared<IntLiteralExpr>(
+                        *v, usualArithType(lhs->type, rhs->type));
                 }
                 // 除零：不折（保留运行期语义，除零不在此求值）
             }
@@ -141,7 +183,9 @@ ExprPtr ConstantFolder::foldNode(ExprPtr expr) {
                 if (u.op == UnaryOp::Neg) {
                     std::cout << std::format("  [fold] {} → {}\n",
                                              describe(expr), -li->value);
-                    return std::make_shared<IntLiteralExpr>(-li->value);
+                    // 一元负号不改形态（[expr.unary.op]/7）：-4L 仍是 long，
+                    // 丢掉 literalType 会让 `K<-4L>` 与 `K<-4>` 撞同一个实例。
+                    return std::make_shared<IntLiteralExpr>(-li->value, li->literalType);
                 }
                 if (u.op == UnaryOp::Not) {
                     std::cout << std::format("  [fold] {} → {}\n",

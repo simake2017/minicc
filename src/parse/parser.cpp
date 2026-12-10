@@ -603,6 +603,12 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
             }
             // [temp.arg.nontype]：true/false 是 bool 值实参，如 `enable_if<true, T>`。
             else if (check(TokenType::KwTrue) || check(TokenType::KwFalse)) {
+                // `K<true + 1>`：与整数字面量两支同款前瞻 —— 后面跟运算符说明这一位
+                // 是常量表达式，不是裸字面量，交完整表达式解析（[expr.const]）。
+                if (m_pos + 1 < m_tokens.size()
+                    && isExprContinuation(m_tokens[m_pos + 1].type)) {
+                    goto parseConstExprArg;
+                }
                 bool b = check(TokenType::KwTrue);
                 advance();
                 logParse(
@@ -616,6 +622,11 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
             // 对照 clang：ParseTemplateArgument 里 tok::char_constant 走
             // clang/lib/Sema/SemaExpr.cpp:Sema::ActOnCharacterConstant（值留到 Sema 才求值）。
             else if (check(TokenType::CharLiteral)) {
+                // `K<'A' + 1>`：同上，字符字面量后面跟运算符 ⇒ 走完整表达式解析。
+                if (m_pos + 1 < m_tokens.size()
+                    && isExprContinuation(m_tokens[m_pos + 1].type)) {
+                    goto parseConstExprArg;
+                }
                 const Token& tok = advance();
                 int64_t val = 0;
                 for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
@@ -647,7 +658,31 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                     a.valueExpr = e;
                     args.push_back(a);
                 } else {
-                    args.push_back(TemplateArg::ofType(parseType()));
+                    // [temp.arg]p2：type-id 与 expression 的歧义【解为 type-id】。
+                    // 但"解为 type-id"不等于"一律当 type-id"——先整条试一遍，试探结束
+                    // 在 ','/'>' 上才算这一位读成了类型；停在 `+`/`(` 上就整条回滚，
+                    // 按常量表达式重解析。`Box<a>` 停在 '>' ⇒ 仍走原路（Sema 侧对
+                    // NTTP 位的裸名用常量表重解），既有日志零漂移。
+                    // 参考 clang：Parser::ParseTemplateArgument 先 isCXXTypeId(
+                    // TentativeCXXTypeIdContext::AsTemplateArgument)，不成再
+                    // ParseConstantExpressionInExprEvalContext —— 表达式是兜底。
+                    TypePtr typeArg;
+                    bool isTypeArg = false;
+                    {
+                        TokenCheckpoint cp(*this);
+                        try {
+                            typeArg = parseType();
+                            // 词法器不合并 '>>'（lexer.cpp 的 '>' 分支），嵌套模板
+                            // `Box<Box<int>>` 天然是两个 Greater，判据无需拆分。
+                            isTypeArg = check(TokenType::Comma)
+                                     || check(TokenType::Greater);
+                        } catch (const ParseError&) {
+                            isTypeArg = false;   // `-a` 在类型语法上不成立（预期路径）
+                        }
+                        if (isTypeArg) cp.commit();   // 未确认 ⇒ 游标与试探日志一并回卷
+                    }
+                    if (!isTypeArg) goto parseConstExprArg;
+                    args.push_back(TemplateArg::ofType(typeArg));
                 }
             }
         } while (match(TokenType::Comma));

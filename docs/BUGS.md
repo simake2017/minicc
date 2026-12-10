@@ -5168,3 +5168,98 @@ SelfPolymorphicWithoutPolyBase`；集成 mi_17（rc=55，双对拍 clang）；
 突变 2 条（基类/字段各自退回 8）单测红且布局产物里的偏移行消失。
 
 ★ **边界**：EBO、基类尾部填充复用未做；`sizeof` / `alignof` 语法层仍无（L1 批）。
+
+---
+
+## B85. 名字开头的模板实参被 parseType 吃掉半截：整条声明退化成比较链（✅ 已修）
+
+- severity: high（合法程序被拒，且诊断指错位置） ｜ status: **fixed** ｜ related:
+  `src/parse/parser.cpp`（`parseTemplateArgumentList`）、docs/learn/75
+
+```cpp
+const int a = 5;
+template<int N> struct Box { int get() { return N; } };
+int main() { Box<a + 1> b; return b.get(); }   // clang: rc=6
+```
+
+| 写法 | clang | minicc（修前） | minicc（修后） |
+|---|---|---|---|
+| `Box<a>` | 5 | 5 | 5（路径不变） |
+| `Box<a + 1>` | 6 | ❌ `use of undeclared identifier 'Box'` | 6 |
+| `Box<-a>` | -5 | ❌ 同上 | -5 |
+| `Box<a ? b : a>` | 2 | ❌ 同上 | 2 |
+| `Box<foo()>` | 3 | ❌ 同上 | ❌ `not a constant expression`（值另做） |
+
+**根因**：`parseTemplateArgumentList` 的表达式入口只有三个特例（`(` 开头、`!` 开头、
+字面量后跟运算符）。**凡是名字开头的实参一律 `TemplateArg::ofType(parseType())`
+且没有试探回退**：`parseType` 吃掉 `a` 后停在 `+`，`expect(Greater)` 当场失败，异常
+冲出模板实参表、被上层「声明 vs 表达式」的试探捕获 ⇒ 整条 `Box<a + 1> b;` 退化成
+比较链 `Box < a + 1 > b` ⇒ 报的是 `Box` 未声明（4:14），完全不提实参。
+`Box<a>` 之所以能过，是 Sema 在 NTTP 位用常量表**事后重解**兜住的 —— 兜的恰好是
+最简单的那一种形态。
+
+**修法**：`[temp.arg]/2` 的「歧义解为 type-id」只在**两边都读得通**时生效。改成试探：
+`parseType()` 成功且停在 `,`/`>` 上才算这一位读成类型，否则 `TokenCheckpoint` 整条回滚，
+落表达式路径。判据只有一条（试探结束位置），不补特例清单。
+对照 clang `Parser::ParseTemplateArgument`（`isCXXTypeId` → 常量表达式兜底）。
+
+**验证**：单测 `TemplateArgExpression.*` 7 例；集成 tmpl_80（rc=70，双对拍 clang）/
+tmpl_81（rc=1，诊断指向实参）；突变 3/3 两侧全红（后缀判据退场 / 求值失败不报错 /
+回滚保留日志）；既有 202 份基线**逐字节零漂移**。
+
+★ **边界**：constexpr 函数调用求值未做（`Box<foo()` 只到「不是常量表达式」）；
+诊断位置 `1:1`（`Type`/`TemplateArg` 无 location 字段）；
+`Box<a > b>` 仍按类型读（要比较就加括号）。
+
+---
+
+## B86. 布尔/字符字面量的 NTTP 句子断在两层：parser 无前瞻、折叠器只认整数字面量（✅ 已修）
+
+- severity: high（合法程序被拒） ｜ status: **fixed** ｜ related:
+  `src/parse/parser.cpp`（`parseTemplateArgumentList`）、`src/ast/constant_folder.cpp`（`literalValue`）、
+  docs/learn/76、TODO.md O 组第 1/2 条
+
+```cpp
+template<int N> struct K { int get() { return N; } };
+int main() { K<true + 1> k; return k.get(); }   // clang: rc=2
+```
+
+| 写法 | clang | minicc（修前） | minicc（修后） |
+|---|---|---|---|
+| `K<true + 1>` | 2 | ❌ `use of undeclared identifier 'K'` | 2 |
+| `K<'A' + 1>` | 66 | ❌ 同上 | 66 |
+| `K<true && false>` | 0 | ❌ 同上 | 0 |
+| `K<true ? 7 : 9>` | 7 | ❌ 同上 | 7 |
+| `K<true>` / `K<'a'>` | 1 / 97 | ✅ | ✅（同一条路，零漂移） |
+
+**根因是两层，任一层都足以让整条断掉**：
+
+1. **语法层**：`parseTemplateArgumentList` 的四支字面量分支里，只有 `-IntLiteral`
+   与 `IntLiteral` 带 `isExprContinuation` 前瞻。`KwTrue/KwFalse` 与 `CharLiteral`
+   两支没有 ⇒ `true` 被当成整个实参吃下，游标停在 `+` ⇒ `expect('>')` 失败
+   ⇒ 异常冲出实参表、被上层「声明 vs 表达式」的试探捕获 ⇒ 整条声明退化成比较链。
+2. **求值层**：即便 parser 放行，`ConstantFolder::foldNode` 的 Binary/Unary 分支
+   只认 `NodeKind::IntLiteral`，`BoolLiteral` / `CharLiteral` 折不出来 ⇒
+   求值器报 `non-type template argument is not a constant expression`。
+
+**修法**：语法层给两支补上同款前瞻（判据仍是那一条「后面还接着运算符吗」）；
+求值层把「字面量 → 数值」收成 `literalValue` 一个函数，三种字面量并列。
+
+**为什么只修一层不可观测**：修语法不修求值 ⇒ 诊断从「未声明标识符」变成
+「不是常量表达式」，还是错的；修求值不修语法 ⇒ 那段代码根本执行不到。
+
+**验证**：单测 `ConstFoldLiterals.*` 5 例；集成 tmpl_82（rc=191，六形态合一，
+双对拍 clang）；突变 3/3 两侧全红（布尔前瞻退场 ⇒ 诊断回落 / 布尔取值取反 ⇒ rc 172 /
+字符取值 +1 ⇒ rc 193）；既有 204 份基线**逐字节零漂移**。
+
+**追加（同日，O 组第 3 条）**：折叠器造结果字面量时不传 `literalType` ⇒ 形态退回 int。
+在 `template<int N>` 下看不出来（值位转换本来就会转 int），但 `template<auto N>` 下
+`A<4L + 1>` 与 `A<5>` **撞同一个实例键**（clang 是 long 5 与 int 5 两个特化）。
+修法：`literalValue` 返回「值 + 形态」，Binary 结果按 `usualArithType` 取
+（bool/char 提升为 int，再在 long 家族与 int 里取宽者）；一元负号不改形态。
+★ 这是「值一样、身份不同」的错误：运行 rc 抓不到（5 还是 5），观测点只能是日志里的
+推导类型 —— 突变 `folded-type-dropped` 正是这么被抓住的。集成 tmpl_83（rc=43，双对拍 clang）。
+
+★ **边界**：形态只分两级（int / long 家族），`unsigned long` 与 `long` 未区分；
+一元 `!true` / `-'a'` 不折；短路常量消除未做；`K<'a' < 'b'>` 仍失败
+（`isExprContinuation` 刻意不含 `Less/Greater`）。

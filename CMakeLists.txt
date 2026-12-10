@@ -115,6 +115,8 @@ add_executable(unit_tests
     tests/unit/test_layout_finalize.cpp
     tests/unit/test_vtable_segments.cpp
     tests/unit/test_canonical_scope_source.cpp
+    tests/unit/test_template_arg_expr.cpp
+    tests/unit/test_const_fold_literals.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp
@@ -166,6 +168,8 @@ set(ITEST_EXCLUDES
     tests/mi/test_mi_11_ambiguous_member.cpp  # [class.member.lookup]/8 歧义报错用例
     tests/stl/test_stl_06_builtins.cpp        # 内建边界探测，预期 rc=1
     tests/tmpl/test_tmpl_42_order_ambiguous.cpp # [temp.class.order] 歧义，预期 rc=1
+    tests/tmpl/test_tmpl_81_nttp_call_arg_unsupported.cpp # constexpr 函数常量求值未实现：
+                                              # clang 接受（rc=0），minicc 预期 rc=1
     tests/stl/test_stl_02_subscript.cpp       # minicc 的 v[i] 下标糖（无 operator[]），主机编译器不认
     tests/stl/test_stl_04_map.cpp             # 同上：m[k] 下标糖
     tests/tmpl/test_tmpl_15_deduce_forms.cpp  # return x（左值）按 T&& 返回：minicc 宽松放行，

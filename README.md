@@ -107,6 +107,8 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 | 类模板（显式实参） | [temp.class] | tmpl 01..10（回归红线，永远全绿） |
 | 函数模板实参推导 | [temp.deduct] 合一算法 | tmpl 11..19 |
 | NTTP（整型家族/字符/`auto`/值位参与偏特化） | [temp.arg.nontype] | tmpl 21..26、61..68 |
+| 模板实参的类型/表达式分界（`Box<a+1>`、`Box<-a>`、`Box<a?b:a>`） | [temp.arg]/2 | tmpl 80、81 |
+| 字面量常量表达式作 NTTP 实参（`K<true+1>`、`K<'A'+1>`、`K<true?7:9>`） | [expr.const] [conv.prom] | tmpl 82 |
 | 类模板特化 / 偏特化 / 全特化 / 三路择优 | [temp.spec] | tmpl 27..32 |
 | decltype / SFINAE / void_t 探测 / 偏序裁决 | [dcl.type.decltype] CWG 1558 [temp.class.order] | tmpl 33..45 |
 | 别名模板（三处解糖 + 推导期 desugar） | [temp.alias] | tmpl 50 |

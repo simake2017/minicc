@@ -65,6 +65,7 @@
 | ★☆☆ | 模板位默认实参 `template<template<class> class C = Box>` | [temp.param] | — |
 | ★☆☆ | 类外定义特化成员 `template<> int Box<int>::f() {...}` | [temp.expl.spec] | — |
 | ★☆☆ | 别名模板偏特化（语法糖决议） | [temp.alias] 边界 | learn/27 §5 |
+| ★★☆ | **constexpr 函数调用作常量表达式**（`Box<foo()>` 现只到「不是常量表达式」） | [expr.const] 函数体解释执行 / 局部变量 / 递归 / 越界检查 | ExprConstant.cpp ｜ learn/75 §7 |
 | ☆☆☆ | 非整型 NTTP（指针/引用/枚举/字面量类） | [temp.arg.nontype] 地址常量性 | ExprConstant.cpp |
 | ☆☆☆ | 嵌套模板模板参数（depth > 1） | — | learn/33 §5 |
 
@@ -197,15 +198,18 @@
 
 ## O. 常量折叠与常量表达式（2026-12-07 实测）
 
+★ **2026-12-10 进度**：第 1、2 条已修（BUGS.md B86 / docs/learn/76）——
+`K<true + 1>` ⇒ 2、`K<'A' + 1>` ⇒ 66 与 clang 一致；第 3 条（折出字面量丢形态）同日完成。剩第 4、5、6、7、8 条。
+
 起点是用户指着 `src/ast/constant_folder.cpp:99` 问「折叠能完整支持吗，`a + 1`、`foo()` 这些能解析出来么」。
 实测四条链路，★ **前两条不在同一层**：补折叠引擎单独不生效 —— `K<true + 1>` 根本到不了折叠，
 parser 在实参形态判定就把整条 `K<...>` 判失败了（试探回滚 ⇒ 按比较表达式解析 ⇒ 报未声明标识符）。
 
 | 优先级 | 项 | 现状（实测） | 根因位置 | 理论点 |
 |---|---|---|---|---|
-| ★★★ | **NTTP 实参的 char/bool 前瞻缺位** | `K<true + 1>` / `K<'A' + 1>` ⇒ `use of undeclared identifier 'K'`（clang：合法，值为 2 / 66） | `parser.cpp` `parseTemplateArgumentList` 四支里只有 `-IntLiteral` 与 `IntLiteral` 带 `isExprContinuation` 前瞻，`KwTrue/KwFalse` 与 `CharLiteral` 两支没有 | [temp.arg.nontype] + [stmt.ambig] 试探回滚 |
-| ★★☆ | **折叠只认 `IntLiteral`** | `'A' + 1`、`true + 1` 不折（codegen 生成两条指令，运行值对） | `constant_folder.cpp:113-116` 的双 `IntLiteral` 判据 | [expr.const] |
-| ★★☆ | **折出字面量丢类型形态** | `K<4L + 1>` 与 `K<5>` **合并成同一实例** `K<5:int>`；clang 视为不同类型（`void f(K<4L+1>); void f(K<5>);` 重载合法） | `constant_folder.cpp:124` 造 `IntLiteralExpr` 不传 `literalType` | [conv.prom] + usual arithmetic conversions |
+| ~~★★★~~ ✅ | ~~**NTTP 实参的 char/bool 前瞻缺位**~~（2026-12-10 已完成，BUGS.md B86 / learn/76） | `K<true + 1>` / `K<'A' + 1>` ⇒ `use of undeclared identifier 'K'`（clang：合法，值为 2 / 66） | `parser.cpp` `parseTemplateArgumentList` 四支里只有 `-IntLiteral` 与 `IntLiteral` 带 `isExprContinuation` 前瞻，`KwTrue/KwFalse` 与 `CharLiteral` 两支没有 | [temp.arg.nontype] + [stmt.ambig] 试探回滚 |
+| ~~★★☆~~ ✅ | ~~**折叠只认 `IntLiteral`**~~（2026-12-10 已完成，同上：`literalValue` 三种字面量并列） | `'A' + 1`、`true + 1` 不折（codegen 生成两条指令，运行值对） | `constant_folder.cpp:113-116` 的双 `IntLiteral` 判据 | [expr.const] |
+| ~~★★☆~~ ✅ | ~~**折出字面量丢类型形态**~~（2026-12-10 已完成，BUGS.md B86 追加 / learn/76 v2） | `K<4L + 1>` 与 `K<5>` **合并成同一实例** `K<5:int>`；clang 视为不同类型（`void f(K<4L+1>); void f(K<5>);` 重载合法） | `constant_folder.cpp:124` 造 `IntLiteralExpr` 不传 `literalType` | [conv.prom] + usual arithmetic conversions |
 | ★☆☆ | `foldNode` 的 `default` 不递归 | `foo(1 + 2)` 的实参内、`arr[1 + 1]` 的下标内都不折（纯少优化，运行值对） | `constant_folder.cpp:214-216` | 常量传播的递归面 |
 | ★☆☆ | 无短路常量消除 | `0 && foo()` 不折 | `tryBinary` 要求两侧都已折成常量 | [expr.log.and] |
 | ★☆☆ | NTTP 求值失败的诊断位置 | `K<1 / 0>` 报 `1:1`（借模板声明行，不是实参位置） | `TemplateArg` 无 `location` 字段 | 诊断定位 |
