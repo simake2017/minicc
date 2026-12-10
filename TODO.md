@@ -195,6 +195,36 @@
 ★ 顺带修掉两条同族缺陷：**B83**（thunk 调整量按段偏移取反，目标属于中间基类时静默错位）、
 **B84**（基类摆放与字段起点两处硬编码 8 字节对齐）。
 
+## O. 常量折叠与常量表达式（2026-12-07 实测）
+
+起点是用户指着 `src/ast/constant_folder.cpp:99` 问「折叠能完整支持吗，`a + 1`、`foo()` 这些能解析出来么」。
+实测四条链路，★ **前两条不在同一层**：补折叠引擎单独不生效 —— `K<true + 1>` 根本到不了折叠，
+parser 在实参形态判定就把整条 `K<...>` 判失败了（试探回滚 ⇒ 按比较表达式解析 ⇒ 报未声明标识符）。
+
+| 优先级 | 项 | 现状（实测） | 根因位置 | 理论点 |
+|---|---|---|---|---|
+| ★★★ | **NTTP 实参的 char/bool 前瞻缺位** | `K<true + 1>` / `K<'A' + 1>` ⇒ `use of undeclared identifier 'K'`（clang：合法，值为 2 / 66） | `parser.cpp` `parseTemplateArgumentList` 四支里只有 `-IntLiteral` 与 `IntLiteral` 带 `isExprContinuation` 前瞻，`KwTrue/KwFalse` 与 `CharLiteral` 两支没有 | [temp.arg.nontype] + [stmt.ambig] 试探回滚 |
+| ★★☆ | **折叠只认 `IntLiteral`** | `'A' + 1`、`true + 1` 不折（codegen 生成两条指令，运行值对） | `constant_folder.cpp:113-116` 的双 `IntLiteral` 判据 | [expr.const] |
+| ★★☆ | **折出字面量丢类型形态** | `K<4L + 1>` 与 `K<5>` **合并成同一实例** `K<5:int>`；clang 视为不同类型（`void f(K<4L+1>); void f(K<5>);` 重载合法） | `constant_folder.cpp:124` 造 `IntLiteralExpr` 不传 `literalType` | [conv.prom] + usual arithmetic conversions |
+| ★☆☆ | `foldNode` 的 `default` 不递归 | `foo(1 + 2)` 的实参内、`arr[1 + 1]` 的下标内都不折（纯少优化，运行值对） | `constant_folder.cpp:214-216` | 常量传播的递归面 |
+| ★☆☆ | 无短路常量消除 | `0 && foo()` 不折 | `tryBinary` 要求两侧都已折成常量 | [expr.log.and] |
+| ★☆☆ | NTTP 求值失败的诊断位置 | `K<1 / 0>` 报 `1:1`（借模板声明行，不是实参位置） | `TemplateArg` 无 `location` 字段 | 诊断定位 |
+| ★☆☆ | 以 `<`/`>` 开头的比较实参 | `K<'a' < 'b'>` 退回「未声明标识符」 | `isExprContinuation` 刻意不含 `Less/Greater`（收尾 `>` 同 token） | [temp.names] |
+| ☆☆☆ | 溢出与无符号回绕 | 一律 int64 试算，`INT64_MIN / -1` 不设防 | `tryBinary` 的纯 int64 试算 | [expr.const] UB |
+
+**复现**（一条命令，无需 clang）：
+
+```bash
+printf 'template<int N> struct K{};\nint main(){ K<true + 1> a; return 0; }\n' > /tmp/k.cpp
+./build/minicc /tmp/k.cpp -S -o /tmp/k.s    # ⇒ use of undeclared identifier 'K'
+```
+
+**已验证正常的形态**（不必再查）：`K<1 + 2>` ⇒ 3、`K<(1+2)*3>` ⇒ 9、`const int c=5; K<c*2>` ⇒ 10（常量传播命中）、
+`K<'A'>` / `K<true>` 单字面量、`K<1 / 0>` 已有专用诊断（`non-type template argument is not a constant expression`）。
+
+**受影响资产**（改动前需逐个复核，它们直接断言 AST 形态或报错文案）：
+`tests/unit/test_expr_parser.cpp`、`test_template_deduction.cpp`、`tests/lang/test_basics_20/22/30`。
+
 ## 排期建议
 
 0. **当前**（用户定向）：**主线 L 布局线 L1 → L4** 与 **主线 M STL 自举线 M0 → M5** 交错推进。先 L1（对齐与 `sizeof`/`alignof` —— 没有它，L2~L4 与 M1~M5 都没法与 clang 对拍），再 M0（运算符重载是 STL 的头号门槛）；模板线只剩 K-2/K-3
