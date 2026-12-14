@@ -5334,3 +5334,66 @@ int main() { test<int>::test2<> x; x.v = 5; return x.v; }    // clang: rc=5
 ★ **边界**：内外层同名形参遮蔽（[temp.local]/1）未拒收 —— 需「形参属于哪一层」的
 身份概念，另立一批；替换产物残留形参无自检；函数模板的空实参列表 `f<>()` 与
 `new S<>` 的表达式位置未接；外层部分绑定（`test<int, U>` 里 `A = U`）不固化。
+
+---
+
+## B88. 成员调用入口两条前置判据各缺一半：对象类型不剥引用 / 实参个数不参与筛选（✅ 已修）
+
+- severity: high（静默假阳性：探测型 decltype 答错，无任何报错） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`inferCall` 的 `memberCallClass` / `inferMember` 的
+  `methodArity`）、`include/ast.h`（`MemberExpr::callArity`）、docs/learn/78
+
+**现象**（都跟 clang++-18 对拍）：
+
+| 写法 | clang | 修前 minicc |
+|---|---|---|
+| `declval<Container>().begin()`（零参候补齐全） | 主路判决 | 掉进"按 callee 类型"兜底（`[call] begin() → int (callee type)`） |
+| `declval<OnlyInt>().begin()`（只有 `int begin(int)`） | 替换失败 | 探测**成功**（假阳性） |
+| `declval<NoArgAt>().at(0)`（只有 `at()`） | 替换失败 | 假阳性 |
+| `const Counter c; c.get()` | 主路 | 掉兜底（三行日志） |
+| `Base b; b.f(7)`（`f()` 虚 + `f(int)` 非虚） | 选 `f(int)` | 日志按裸名首命中打成 `(method, virtual)` |
+
+**两个病灶，都在调用入口的前置判据上**：
+
+1. **对象类型归一**：`inferCall` 推导 `memberCallClass` 时只剥指针
+   （`if (objType->isPointer()) objType = objType->pointeeType;`）。
+   `declval<T>()` 给的是 `T&&`、`C& r; r.m()` 给的是 `C&`、const 对象给的是
+   `const C` —— 三者都不是 class，主路判据落空 ⇒ 掉进无择优的兜底路径。
+   对照 clang：[expr.type]/1 规定表达式类型**从不带引用**，const 随 `QualType`
+   一起处理 ⇒ clang 根本没有"剥引用"这一步。本仓 `Type` 是语法骨架、保留引用，
+   所以这一步省不掉，省了就静默退化。
+2. **实参个数**：`inferMember` 调 `findMethodInHierarchy(...)` 时元数固定 `-1`，
+   判据是"类里有没有这个**名字**"。`int begin(int)` 对零实参调用不可行，
+   但这里照样命中 ⇒ 探测型 `decltype` 把"有同名方法"当成"能这样调用"。
+   对照 clang：`AddMethodCandidate`（SemaOverload.cpp:8017）建候选时先算
+   `MinRequiredArgs`，不足即 `Candidate.Viable = false`（`ovl_fail_too_few_arguments`）。
+
+**修法**：
+
+- 归一补两步：`isReference()` 剥引用、`isConst()` 剥 const（顺序由外向内）。
+- `MemberExpr` 新增 `int callArity = -1`；`inferCall` 在推导 callee 之前置成
+  `expr.arguments.size()`，`inferMember` 读它喂给查找。
+  ★ `-1` 表示"只是一次成员访问"（`d.g` 没有实参可数），不能按 0 筛 ——
+  否则"名字存在但形参非空"的方法会被字段访问判死。
+- `findMethodInHierarchy` / `findMethodInClass` 新增 `arity` 形参，
+  判据一行：`if (arity >= 0 && method->parameters.size() != arity) continue;`。
+
+**为什么两条必须同批**：不修①就走不到②（`T&&` 认不出类，`callArity` 传下去没人读）；
+只修①会把假阳性从"偶然对"变成"稳定错"（进主路筛掉了，退回兜底又按裸名命中）。
+
+**验证**：单测 `MemberCallArgs.*` 4 例（引用对象走主路 / 零实参探测必须失败 /
+字段访问保持 -1 / 重载按元数选）；集成 tmpl_86（rc=95，六项探测 + 一个重载形态，
+双对拍 clang）；突变 2/2 两侧全红（`tools/verify-member-call-arity-mutations.py`：
+剥引用退场 ⇒ `[class-scoped member call]` 消失，退化成 `(callee type)` /
+元数不传 ⇒ `(method, virtual)` 出现，inference 层选错重载）。
+ctest 562 → **566**；集成基线 206 → **209** 份（新增 tmpl_86，同时把上一批漏刷的
+tmpl_84/85 纳入）。
+
+★ **本批突变的观测点是日志不是 rc** —— 老路径的兜底对 `Container` / `HalfRange`
+也给出正确答案，rc 抓不到；这本身是 §1 病灶的旁证：错的是"判决走哪条路"，
+不是"结果对不对"。
+
+★ **边界**：名字隐藏（[class.member.lookup]/3）未实现（`D::f()` 不隐藏 `A::f(int)`，
+`lang__test_basics_07` 的 `via 'A'` 行是它外显）；`inferCall` 与 `inferMember`
+各有一份剥 ptr/ref/const，待收口成 `normalizeObjectType()`；
+`findMethodInClass` 的个数判据是精确相等，默认实参形参的少参调用会被判死。

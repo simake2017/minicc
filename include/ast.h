@@ -224,6 +224,13 @@ struct MemberExpr : Expression {
     bool        isArrow;     // true 表示 ->, false 表示 .
     bool        isMethodCall = false; // Sema 标记成员调用及类型限定访问；`Cls<Args>::member` 不依赖对象实例。
     bool        isTypeAccess = false;
+
+    // 成员【调用】点的实参个数；-1 = 只是一次成员访问（没有实参可数）。
+    // [over.match.funcs] 的可行性第一步就是参数个数，而成员查找发生在 inferMember
+    // 里、拿不到上层 CallExpr —— 故由 inferCall 在推导前记到节点上。
+    // demo：`declval<T>().begin()` ⇒ callArity=0 ⇒ `int begin(int)` 不可行（SFINAE 失败）；
+    //       `d.g`（字段访问）⇒ -1 ⇒ 不按个数筛。
+    int         callArity = -1;
     std::vector<TemplateArg> explicitTemplateArgs;
 
     // 成员模板实例化符号由 Sema 选定并回填，CodeGen 不再依据实参自行定名。

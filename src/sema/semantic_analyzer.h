@@ -629,9 +629,12 @@ private:
     /** 沿基类链 BFS 找方法（含本类自身）；返回 nullptr 表示整条链都没有。
      *  遍历顺序与 inferCall 一致：本类 → 直接基类 → 更远的祖辈。
      *  declaringClass（可空）回填"在哪个类里命中的"，用于日志里的 via 'X'。 */
+    /** arity >= 0 时按调用点实参个数筛选候选（成员【调用】）；
+     *  -1 表示不按个数筛（`d.g` 这种成员访问没有实参可数）。 */
     FuncDeclPtr findMethodInHierarchy(const std::string& className,
                                       const std::string& methodName,
-                                      std::string* declaringClass = nullptr) const;
+                                      std::string* declaringClass = nullptr,
+                                      int arity = -1) const;
     /** derived 是不是 base，或者 base 是不是 derived 的（间接）基类 —— 含"自己算自己"。
      *  这条关系是限定名的判据：`Q::m` 只有在 Q 是【当前类或它的基类】时才是
      *  [expr.prim.id.general]/3 的"隐式 this 成员访问"，否则是命名空间限定名

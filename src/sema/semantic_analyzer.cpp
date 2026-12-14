@@ -4443,6 +4443,10 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
         auto mem = std::static_pointer_cast<MemberExpr>(expr.callee);
         funcName = mem->memberName;
         mem->isMethodCall = true;
+        // 成员查找发生在 inferMember 里，那一步看不到上层 CallExpr —— 调用点的
+        // 实参个数必须现在就记到节点上，否则它只能用 arity=-1「不看个数」，
+        // 于是 `declval<T>().begin()` 会把 `int begin(int)` 误判成存在。
+        mem->callArity = static_cast<int>(expr.arguments.size());
         // 先推导 callee 成员表达式，给 mem->object 标注 resolvedType（如 shape → Shape*）。
         // CodeGen::emitCall 依赖该类型解引用出类名、查 vtable 条目，从而把 shape->area()
         // 降级为经 _vptr 的间接调用；否则下方 m_functionMap 命中方法名后提前返回，对象
@@ -4575,7 +4579,13 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
             m_inferDepth--;
         }
         TypePtr objType = memberCallee->object->resolvedType;
-        if (objType && objType->isPointer()) objType = objType->pointeeType;
+        // 对象类型归一（[expr.ref]）：指针剥一层、引用剥一层、const 剥掉。
+        // ★ 只剥指针是不够的 —— `declval<T>()` 给的是 `T&&`，`C& r; r.m()` 给的是
+        //   `C&`，它们都不是 class，主路判据落空就会掉进"无择优"的兜底路径。
+        //   inferMember 早就按这三步归一了，调用入口没有理由用另一套。
+        if (objType && objType->isPointer())   objType = objType->pointeeType;
+        if (objType && objType->isReference()) objType = objType->referencedType;
+        if (objType && objType->isConst())     objType = objType->stripConst();
         if (objType && objType->isClass()) memberCallClass = objType->name;
     } else if (calleeVar && !callQualifierClass.empty()) {
         memberCallClass = callQualifierClass;
@@ -4611,6 +4621,7 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
         }
         auto mem = std::make_shared<MemberExpr>(thisVar, name, /*isArrow=*/true);
         mem->isMethodCall         = true;
+        mem->callArity            = static_cast<int>(argTypes.size());
         mem->resolvedCalleeSymbol = sym;
         mem->location             = loc;
         return mem;
@@ -5882,16 +5893,19 @@ SemanticAnalyzer::resolveQualifiedField(const std::string& ownerClass,
 
 FuncDeclPtr SemanticAnalyzer::findMethodInHierarchy(const std::string& className,
                                                     const std::string& methodName,
-                                                    std::string* declaringClass) const {
+                                                    std::string* declaringClass,
+                                                    int arity) const {
     // 遍历顺序刻意与 inferCall 的成员方法搜索保持逐字一致（基类名 insert 到队首、
     // 从队尾取）—— 否则"两个基类都有同名方法"时两条通路会选中不同的那一个。
+    // arity < 0 ⇒ 不看参数个数（`d.g` 这种成员访问没有实参可数）；
+    // 成员【调用】的调用点会把实参个数传下来（[over.match.funcs] 的可行性第一步）。
     std::vector<std::string> searchQueue = {className};
     std::set<std::string> searched;
     while (!searchQueue.empty()) {
         std::string clsName = searchQueue.back();
         searchQueue.pop_back();
         if (!searched.insert(clsName).second) continue;
-        if (auto method = findMethodInClass(clsName, methodName, -1)) {
+        if (auto method = findMethodInClass(clsName, methodName, arity)) {
             if (declaringClass) *declaringClass = clsName;
             return method;
         }
@@ -6087,8 +6101,14 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     }
 
     // [class.member.lookup]：方法查找沿当前类及基类链进行，与调用候选查找共用规则。
+    // ★ 成员【调用】按调用点的实参个数筛选（callArity 由 inferCall 记录）：
+    //   `declval<T>().begin()` 是零实参调用，`int begin(int)` 在这一步就不可行 ——
+    //   否则探测代码会把"有同名方法"当成"能这样调用"（clang 走 [over.match.funcs]）。
+    //   成员【访问】（`d.g`）保持 -1：没有实参可数，不能按个数拒。
     std::string declCls;
-    if (auto method = findMethodInHierarchy(actualType->name, expr.memberName, &declCls)) {
+    const int methodArity = expr.isMethodCall ? expr.callArity : -1;
+    if (auto method = findMethodInHierarchy(actualType->name, expr.memberName,
+                                            &declCls, methodArity)) {
         // [class.access]：方法命中的访问判据（声明类取方法声明上的属主类）。
         checkMemberAccess(method->ownerClassName.empty() ? declCls : method->ownerClassName,
                           method->access, expr.memberName, expr.location);

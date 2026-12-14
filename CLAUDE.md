@@ -41,6 +41,42 @@
 
 ### 最近批次（完整记录）
 
+✅ **成员调用入口两条前置判据已完成（BUGS.md B88，docs/learn/78）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:4462` 问的那句「**这个地方如果推导出是右值，
+然后比如对于 test_tmpl_35_void_t_detect.cpp:77 这种，后面是什么表达式**」，追问
+「**是 call 还是 member**」，再追「**查找 begin 的过程是走哪里呢**」。
+AST 是 CallExpr → callee MemberExpr → object CallExpr，两层套在一起；
+顺着这条链查出**两条前置判据各缺一半**（都与 clang 对拍）：
+① **对象归一**：`inferCall` 推 `memberCallClass` 只剥**指针** ⇒ `declval<T>()` 给的
+`T&&`、`C& r` 给的 `C&`、`const C` 三者都不是 class ⇒ 主路判据落空、掉进无择优的
+兜底路径（`[call] begin() → int (callee type)`）。★ clang 里没有这一步 ——
+[expr.type]/1 规定表达式类型**从不带引用**；本仓 `Type` 是语法骨架、保留引用，
+省掉一步就静默退化。
+② **实参个数**：`inferMember` 查方法固定元数 `-1` ⇒「有同名方法」被当成
+「能这样调用」：`declval<OnlyInt>().begin()`（只有 `int begin(int)`）**假阳性**
+（clang 替换失败、判 false）。对照 `AddMethodCandidate`（SemaOverload.cpp:8017）
+先算 `MinRequiredArgs`、不足即 `Viable=false`。
+修法各一处：归一补两步（剥引用 / 剥 const，由外向内）；`MemberExpr::callArity`
+记录调用点实参个数（`-1` = 只是成员访问，**不能按 0 筛**，否则 `s.begin` 撞字段名
+的形态全死），`findMethodInHierarchy`/`findMethodInClass` 新增 arity 判据。
+★ **两条必须同批**：不修①走不到②；只修①会把假阳性从「偶然对」变成「稳定错」
+（主路筛掉了，退回兜底又按裸名命中）。
+测试 `MemberCallArgs.*` **4 例**（引用对象走主路 / 零实参探测必须失败 / 字段访问
+保持 -1 / 重载按元数选）+ 集成 tmpl_86（rc=**95**，六项探测 + 一个重载形态，
+双对拍 clang）。突变 **2/2** 两侧全红（`tools/verify-member-call-arity-mutations.py`：
+剥引用退场 ⇒ `[class-scoped member call]` 消失；元数不传 ⇒ `(method, virtual)` 出现）。
+★ **观测点是日志形状，不是 rc** —— 老路径的兜底对简单形态也能答对，
+这本身是「错的是判决走哪条路」的旁证。
+ctest 562 → **566**；集成 208 → **209** 份（新增 tmpl_86，并把上一批漏刷的
+tmpl_84/85 一并纳入），13 份日志漂移逐份说明：**6 份**「引用/const 对象三行合一行」（basics_21 /
+basics_40 / tmpl_35/36/37/39）/ **1 份** `mi_13` 的 `(method, virtual)` → `(method)`
+（修正）/ **1 份** `basics_07` 的 `via 'A'`（名字隐藏未实现的既有边界外显）/
+**5 份**是上一批未刷基线留下的陈旧产物（`fold_01` 与 `tmpl_80/81/82/83`，
+其中 tmpl_80/82 的 rc 1→0 属于上一批的修复）—— 本批自己造成的只有前 8 份。
+★ **边界**：名字隐藏（[class.member.lookup]/3）未实现／`inferCall` 与 `inferMember`
+各有一份剥 ptr/ref/const，待收口成 `normalizeObjectType()`／`findMethodInClass`
+的个数判据是精确相等，默认实参形参的少参调用会被判死。
+
 ✅ **模板实参三处「写了但没人看」已完成（BUGS.md B87，docs/learn/77）** ——
 ★ 起点是用户指着 `semantic_analyzer.cpp:5493`（默认实参填充的 `prior` 构造）与
 `template_instantiation.cpp:658`（`substituteType` 的形参分支）问的那句
@@ -198,14 +234,6 @@ clang **逐槽同序**）。突变 **3/3** 两侧全红（主表不占槽 ⇒ 20
 文档 docs/learn/73 + BUGS.md B80/B81/B82（open → fixed）+ ROADMAP §0.1 批 0-22 ✅ + README。
 ★ **边界**：虚继承（vbase 偏移）/ 协变返回 thunk（B65 同族）/ construction vtable /
 菱形下同一基类两个子对象的段归属，均未做。
-
-✅ **全局类对象完整存储与地址表示已完成（BUGS.md B50，docs/learn/72）** ——
-① 全局类对象按 Sema 类表中的 `classLayout.totalSize` 发射 `.zero`，不再固定 8 字节；
-② `visit(VarExpr)` 的全局类值取地址，标量/类指针仍加载值；既有 sret 与引用返回复用该约定。
-6 个 `GlobalClass.*` 单测 + 集成 60/61/62，与 clang 对拍 rc=37/43/47；
-突变 2/2 双侧红（尺寸退化破坏相邻 guard 得 102；地址退化 SIGSEGV），构建错误不算捕获。
-ctest 518 → **524**；集成 194 → **197**，既有 194 份归一化临时输出路径后逐字节不变。
-★ 边界：全局动态构造/析构、显式初始化式、全局引用变量、完整对齐模型均另做。
 
 ✅ **多继承 this 调整量的单一来源已完成（BUGS.md B78，docs/learn/70）** ——
 ★ 起点是用户看 `_ZTV` 布局图时提的两句：「**这里好像没有把字段算进去**」（答：`_ZTV` 内部
@@ -421,6 +449,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 67 | 模板实参的类型/表达式分界（BUGS.md B85） | learn/75 ｜ B85 ｜ tests×3 |
 | 68 | 布尔/字符字面量作 NTTP 常量表达式（BUGS.md B86） | learn/76 ｜ B86 ｜ tests×3 |
 | 69 | 模板实参三处「写了但没人看」（BUGS.md B87） | learn/77 ｜ B87 ｜ tests×4 |
+| 70 | 成员调用入口两条前置判据（对象归一 + 实参个数，BUGS.md B88） | learn/78 ｜ B88 ｜ tests×3 |
 
 ### 交接状态
 
