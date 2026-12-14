@@ -5263,3 +5263,74 @@ int main() { K<true + 1> k; return k.get(); }   // clang: rc=2
 ★ **边界**：形态只分两级（int / long 家族），`unsigned long` 与 `long` 未区分；
 一元 `!true` / `-'a'` 不折；短路常量消除未做；`K<'a' < 'b'>` 仍失败
 （`isExprContinuation` 刻意不含 `Less/Greater`）。
+
+## B87. 模板实参三处「写了但没人看」：空实参表 / 依赖表达式 / 跨层默认值（✅ 已修）
+
+- severity: high（合法程序被拒 + 静默算错） ｜ status: **fixed** ｜ related:
+  `src/ast/type.h`（`hasExplicitArgs`）、`src/parse/parser.cpp`（三处置位）、
+  `src/sema/semantic_analyzer.cpp`（`resolveType` 判据 / CTAD 判据 / `resolveTypeQualifier`）、
+  `src/sema/template_instantiation.cpp`（`cloneTemplateParams` / `substituteType` 两支）、
+  docs/learn/77
+
+```cpp
+template<class A = int> struct S { A v; };
+int main() { S<> s; s.v = 3; return s.v; }            // clang: rc=3
+
+template<int N>  struct Buf { int a[N]; };
+template<int M>  struct Holder { Buf<M + 1> b; };
+int main() { Holder<3> h; h.b.a[3] = 7; return h.b.a[3]; }   // clang: rc=7
+
+template<class T>
+struct test { template<class A = T> class test2 { public: A v; }; };
+int main() { test<int>::test2<> x; x.v = 5; return x.v; }    // clang: rc=5
+```
+
+| 写法 | clang | minicc（修前） | minicc（修后） |
+|---|---|---|---|
+| `S<> s;` | 3 | ❌ `'S' is a class template; provide template arguments` | 3 |
+| `test<int>::test2<> x;` | 5 | ❌ `no type named 'test2' in 'test_int'` | 5 |
+| `Holder<3>` 的 `Buf<M + 1>` | 7 | ❌ `non-type template argument is not a constant expression` | 7 |
+| `int a[N]` + `Arr<4>` | ✅ | ❌ `array size is not a constant expression` | ✅ |
+| `test<int>::test2<>`（缺默认值） | 实参太少 | ❌ `no type named 'test2'` | ✅ `expects at least 1 argument(s)` |
+| `Alias<>`（别名模板带默认值） | ✅ | ❌ `alias template 'Alias' expects 1 argument(s), got 0` | ✅ 别名解糖同样补齐 |
+
+**三个病灶，都是「信息在上一层已经有了，下一层根本不看」**：
+
+1. **空实参表**：`Type::templateArgs` 是裸 vector，`S<>` 与裸 `S` 都是空
+   ⇒ `resolveType` 的判据 `!templateArgs.empty()` 认不出模板 id
+   ⇒ 前者被当模板名拒收、限定形态更歪（报"没有这个类型"）。
+   对照 clang：`S<>` 是 `TemplateSpecializationType`（实参可为空），裸 `S` 是另一个
+   AST 节点，Empty/Absent 在 AST 层就分开了。
+2. **依赖表达式**：`TemplateArg::valueExpr` 与 `Type::arraySizeExpr` 都是 `ExprPtr`，
+   而替换引擎按 `TypePtr` 递归 —— 两处压根没被访问过
+   （`grep -c 'valueExpr\|arraySizeExpr' template_instantiation.cpp` = 0）。
+   求值器拿到未绑定的形参名，只能报"不是常量表达式"。
+3. **跨层默认实参**：`defaultArg` 在克隆 `TemplateDecl` 时整块不碰
+   （`grep -c defaultArg template_instantiation.cpp` = 0）⇒ 外层 `T := int` 之后，
+   内层的 `A = T` 仍是悬空的形参名。★ 这是**静默**的那种：编译过、rc 看似正常，
+   字段宽度却是 0 / 错宽（本用例用 2^32 把它变成 rc=100）。
+
+**修法**（判据、替换、搬运各一处）：
+
+- 结构加事实：`Type::hasExplicitArgs`，parser 三处 `parseTemplateArgumentList()` 后置位；
+  `resolveType` / CTAD / 限定名分支的判据由「实参非空」换成「写过实参列表」。
+- 替换补两支：`substituteType` 的 Array 支替换 `arraySizeExpr`、模板 id 实参支替换
+  `arg.valueExpr`（复用现成的 `cloneExpr`，它本来就会做 NTTP 名替换）。
+- 搬运补一处：`cloneTemplateParams` 深拷贝形参表并把 `defaultArg` 按外层替换表固化
+  （`template<class A = T>` 在外层 `T := int` 后变成 `A = int`）。
+- 别名同族：`expandAliasTemplate` 的个数校验从"完全相等"改成"先补默认实参再校验"，
+  与类模板路径同一口径（`Alias<>` 修前直接拒收）。
+
+**为什么②必须和①同批**：不修①就走不到③（空 `<>` 在到达默认实参填充之前就被拒），
+不修③则①修好之后立刻暴露「默认实参填了个悬空的 T」—— 三层堆在同一条观察链上。
+
+**验证**：单测 `EmptyTemplateArgs.*` 5 例 + `DependentExprArgs.*` 3 例；
+集成 tmpl_84（rc=70，空表 + 跨层默认值合一，双对拍 clang）/ tmpl_85（rc=136，
+值实参与数组尺寸合一，双对拍 clang）；突变 4/4 两侧全红
+（`tools/verify-empty-template-args-mutations.py`：判据退场 ⇒ 诊断回落 /
+跨层固化退场 ⇒ **rc=100**，字段宽度静默变窄 / 值实参表达式退场 ⇒ 不是常量表达式 /
+数组尺寸退场 ⇒ 尺寸不是常量表达式）；既有 206 份集成基线**逐字节零漂移**；ctest 554 → **562**。
+
+★ **边界**：内外层同名形参遮蔽（[temp.local]/1）未拒收 —— 需「形参属于哪一层」的
+身份概念，另立一批；替换产物残留形参无自检；函数模板的空实参列表 `f<>()` 与
+`new S<>` 的表达式位置未接；外层部分绑定（`test<int, U>` 里 `A = U`）不固化。

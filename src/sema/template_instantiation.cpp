@@ -515,7 +515,8 @@ ClassDeclPtr TemplateInstantiator::instantiate(
     for (auto& mt : templateDecl->classTemplate->memberTemplates) {
         auto clonedMt = std::make_shared<TemplateDecl>();
         clonedMt->location        = mt->location;
-        clonedMt->templateParams  = mt->templateParams;   // 内层形参 U 原样带过
+        // 内层形参 U 原样带过；但内层自己的默认实参若引用了外层形参，必须当场固化。
+        clonedMt->templateParams  = cloneTemplateParams(mt->templateParams, subst);
         clonedMt->typeParams      = mt->typeParams;
         clonedMt->isMemberTemplate = true;
         clonedMt->funcTemplate    = cloneMethod(mt->funcTemplate, subst, instanceName);
@@ -561,6 +562,8 @@ ClassDeclPtr TemplateInstantiator::instantiate(
 
     for (auto& mt : templateDecl->classTemplate->memberClassTemplates) {
         auto clonedMt = std::make_shared<TemplateDecl>(*mt);
+        // 形参表不能与蓝图共享：默认实参 `A = T` 里的 T 要在这里换成外层实参。
+        clonedMt->templateParams = cloneTemplateParams(mt->templateParams, subst);
         clonedMt->classTemplate = cloneNestedClass(mt->classTemplate, subst);
         newClass->memberClassTemplates.push_back(clonedMt);
     }
@@ -700,11 +703,26 @@ TypePtr TemplateInstantiator::substituteType(
         return result;
     }
 
-    // ── Case 2.1: 数组 T[N] → 递归替换 elementType ──
+    // ── Case 2.1: 数组 T[N] → 递归替换 elementType + 尺寸表达式 ──
+    // ★ 尺寸位是表达式（arraySizeExpr），不是类型：它同样可能挂着模板形参
+    //   （`template<int N> struct Arr { int a[N]; }`），必须一起替换，
+    //   否则实例化后折叠器拿到的是未绑定的形参名，报"尺寸不是常量表达式"。
+    //   对照 clang：TreeTransform::TransformType 对 ConstantArrayType 会把
+    //   尺寸表达式一起 Rebuild（SemaTemplateInstantiate.cpp）。
     if (type->isArray() && type->elementType) {
         TypePtr newElem = substituteType(type->elementType, subst);
-        if (newElem != type->elementType) {
-            auto result = Type::makeArray(newElem, type->arraySize);
+        ExprPtr newSizeExpr = type->arraySizeExpr;
+
+        if (type->arraySizeExpr) {
+            newSizeExpr = cloneExpr(type->arraySizeExpr, subst);
+            if (newSizeExpr != type->arraySizeExpr) {
+                std::cout << "    [subst] ★ 数组尺寸表达式已替换（形参 → 实参）\n";
+            }
+        }
+
+        if (newElem != type->elementType || newSizeExpr != type->arraySizeExpr) {
+            auto result = newSizeExpr ? Type::makeArray(newElem, newSizeExpr)
+                                      : Type::makeArray(newElem, type->arraySize);
             return result;
         }
     }
@@ -859,13 +877,28 @@ TypePtr TemplateInstantiator::substituteType(
                 TypePtr na = substituteType(arg.type, subst);
                 if (na != arg.type) changed = true;
                 newArgs.push_back(TemplateArg::ofType(na));
+            } else if (arg.isValue() && arg.valueExpr) {
+                // ★ NTTP 的值可以是【依赖表达式】：`template<int M> struct H { Buf<M + 1> b; };`
+                //   实参本身是 Buf<M+1>，M 换成 3 之后应得 Buf<4>。表达式里的形参名
+                //   由 cloneExpr 替换，求值仍留到 getOrInstantiateClass（那里有折叠器）。
+                //   对照 clang：TemplateArgument 的 Integral 形态可能持有 Expr*，
+                //   TreeTransform::TransformTemplateArgument 会 transform 后延迟求值。
+                TemplateArg na = arg;
+                ExprPtr ne = cloneExpr(arg.valueExpr, subst);
+                if (ne != arg.valueExpr) {
+                    na.valueExpr = ne;
+                    changed = true;
+                    std::cout << "    [subst] ★ 值实参的依赖表达式已替换（求值留到实例化）\n";
+                }
+                newArgs.push_back(na);
             } else {
-                newArgs.push_back(arg);   // NTTP 值实参：值不随类型替换而变
+                newArgs.push_back(arg);   // 常量值实参：值不随类型替换而变
             }
         }
         if (changed) {
             auto rebuilt = Type::makeClass(type->name);
             rebuilt->templateArgs    = newArgs;
+            rebuilt->hasExplicitArgs = type->hasExplicitArgs;   // 模板 id 的身份随重建保留
             rebuilt->nestedQualifier = type->nestedQualifier;
             std::cout << std::format("    [subst] ★ 模板 id 实参替换: {} → {}\n",
                 type->toString(), rebuilt->toString());
@@ -880,6 +913,7 @@ TypePtr TemplateInstantiator::substituteType(
         if (it != subst.end() && it->second.isTemplate()) {
             auto rebuilt = Type::makeClass(it->second.templateName);
             rebuilt->templateArgs    = idNode->templateArgs;
+            rebuilt->hasExplicitArgs = idNode->hasExplicitArgs;
             rebuilt->nestedQualifier = idNode->nestedQualifier;
             std::cout << std::format(
                 "    [subst] ★ 模板模板形参 '{}' → 模板 '{}'：{} → {}\n",
@@ -1030,6 +1064,51 @@ FuncDeclPtr TemplateInstantiator::cloneMethod(
     return newMethod;
 }
 
+// 深拷贝模板形参表，默认实参随外层替换一起固化（[temp.param]/12）。
+// 例：内层 `template<class A = T>` 住在外层 `test<T>` 里，T := int 之后
+//     这一位要变成 `A = int`；不固化的话 A 会绑到悬空的形参名 T 上，
+//     之后内层实例化拿到的默认实参是个"名字"，不是类型。
+// 只替换【外层】能替换的部分：表里没有的名字原样保留，等内层自己绑定。
+// 对照 clang：TreeTransform::TransformTemplateParameterList 搬形参表时
+//   把默认实参一并 transform（SemaTemplateInstantiate.cpp）。
+std::vector<TemplateParamPtr> TemplateInstantiator::cloneTemplateParams(
+    const std::vector<TemplateParamPtr>& params, const TypeSubstitution& subst) {
+
+    std::vector<TemplateParamPtr> out;
+    out.reserve(params.size());
+
+    for (const auto& p : params) {
+        // 值拷贝形参节点：defaultArg 要被换掉，不能与蓝图共享同一份。
+        auto np = std::make_shared<TemplateParam>(*p);
+        if (np->nonType) np->nonType = substituteType(np->nonType, subst);
+
+        if (np->hasDefault) {
+            TemplateArg& d = np->defaultArg;
+            if (d.isType() && d.type) {
+                TypePtr t = substituteType(d.type, subst);
+                if (t != d.type) {
+                    std::cout << std::format(
+                        "    [clone:tparam] default argument of '{}': {} → {}\n",
+                        np->name, d.type->toString(), t->toString());
+                    d = TemplateArg::ofType(t);
+                }
+            } else if (d.isValue() && d.valueExpr) {
+                // 值形态的默认实参是表达式，交由 cloneExpr 做形参名替换。
+                // 求值仍留到使用点（此刻还不知道内层自己的形参绑什么）。
+                ExprPtr e = cloneExpr(d.valueExpr, subst);
+                if (e != d.valueExpr) {
+                    std::cout << std::format(
+                        "    [clone:tparam] default argument of '{}': 表达式已替换\n",
+                        np->name);
+                    d.valueExpr = e;
+                }
+            }
+        }
+        out.push_back(np);
+    }
+    return out;
+}
+
 // 递归克隆嵌套类，字段、方法、别名与成员模板中的外层形参一并替换。
 // 例：Box<int>::Inner 与 Box<double>::Inner 各持独立节点。
 // 保持裸名供 Sema 登记完整路径，避免重复拼接限定名。
@@ -1072,7 +1151,7 @@ ClassDeclPtr TemplateInstantiator::cloneNestedClass(
     for (auto& mt : src->memberTemplates) {
         auto clonedMt = std::make_shared<TemplateDecl>();
         clonedMt->location = mt->location;
-        clonedMt->templateParams = mt->templateParams;   // 内层形参原样带过
+        clonedMt->templateParams = cloneTemplateParams(mt->templateParams, subst);
         clonedMt->typeParams = mt->typeParams;
         clonedMt->isMemberTemplate = true;
         clonedMt->funcTemplate = cloneMethod(mt->funcTemplate, subst, "");
@@ -1080,6 +1159,7 @@ ClassDeclPtr TemplateInstantiator::cloneNestedClass(
     }
     for (auto& mt : src->memberClassTemplates) {
         auto clonedMt = std::make_shared<TemplateDecl>(*mt);
+        clonedMt->templateParams = cloneTemplateParams(mt->templateParams, subst);
         clonedMt->classTemplate = cloneNestedClass(mt->classTemplate, subst);
         cloned->memberClassTemplates.push_back(clonedMt);
     }

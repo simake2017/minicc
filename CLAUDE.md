@@ -41,6 +41,45 @@
 
 ### 最近批次（完整记录）
 
+✅ **模板实参三处「写了但没人看」已完成（BUGS.md B87，docs/learn/77）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:5493`（默认实参填充的 `prior` 构造）与
+`template_instantiation.cpp:658`（`substituteType` 的形参分支）问的那句
+「**这两个地方如果是 templateParam 一般是什么场景，是嵌套 template 类么**」——
+答：直接替换（表里有）是绝大多数；keep-as-is（表里没有）才是"外层形参留给外层"，
+嵌套模板类只是它的一个来源。随即用户要例子，探针跑出**三处独立缺口**。
+① **空实参表**：`Type::templateArgs` 是裸 vector，`S<>` 与裸 `S` 同形 ⇒
+判据 `!templateArgs.empty()` 认不出模板 id：`S<> s;` 报「没给实参」、
+`test<int>::test2<>` 报「没有叫 test2 的类型」（诊断都不指向根因）。
+② **依赖表达式**：`TemplateArg::valueExpr` 与 `Type::arraySizeExpr` 都是 `ExprPtr`，
+替换引擎按 `TypePtr` 递归 ⇒ `grep` 起来 **0 次访问**（`Buf<M + 1>`、`int a[N]`
+求值期报「不是常量表达式」）。
+③ **跨层默认实参**：`defaultArg` 在克隆 `TemplateDecl` 时整块跳过（同样 0 次）⇒
+外层 `T := int` 后内层 `template<class A = T>` 的 A 仍悬空，**字段宽度静默变错**
+（0 字节 / 错宽，值小时看不出来）。
+★ 三处必须同批：不修①走不到③（空 `<>` 在默认实参填充之前就被拒），
+不修③则①修完立刻暴露「默认实参填了个悬空的 T」…… 三层堆在同一条观察链上。
+修法各一处：`Type::hasExplicitArgs` 承载 **Empty ≠ Absent**（parser 三处置位，
+判据换五处，含 `resolveTypeQualifier` 里程序内部造节点的两处 —— 那两处漏置会让
+`Box<int>::value` 立刻红 6 个既有单测）；`substituteType` 的 Array 支与值实参支
+接现成的 `cloneExpr`（它本来就会做 NTTP 名替换）；新增 `cloneTemplateParams`，
+搬内层模板时把 `defaultArg` 按外层替换表固化。
+④ **clang 对照**：`CheckTemplateArgumentList`（无条件按形参表补默认实参，不看
+"有没有写 `<>`"—— 写了就一定进了这个函数）/ `S<>` 在 clang 是
+`TemplateSpecializationType`（实参可为空）与裸 `S` 是两个 AST 节点 /
+`TransformTemplateParameterList` 搬形参表时一并 transform /
+`ConstantArrayType` 在 `TransformType` 里一起 Rebuild。
+测试 `EmptyTemplateArgs.*` **5 例**（含别名模板 `Alias<>`）+ `DependentExprArgs.*` **3 例** + 集成 tmpl_84
+（rc=**70**，空表 + 跨层默认值合一，★ 用 2^32 把 long/int 的宽度差别暴露成返回值）/
+tmpl_85（rc=**136**，值实参 + 数组尺寸合一），双对拍 clang。
+突变 **4/4** 两侧全红（`tools/verify-empty-template-args-mutations.py`：
+判据退场 ⇒ 诊断回落 / 跨层固化退场 ⇒ **rc=100**，编译链接全过、只有字段宽度变 /
+值实参退场 / 尺寸位退场）。
+ctest 554 → **562**；集成 206 → **208** 份，**既有 206 份逐字节零漂移**。
+★ **边界**：内外层同名形参遮蔽（[temp.local]/1）未拒收 —— 需"形参属于哪一层"的
+身份概念（本仓形参只有名字没有层级，这正是 keep-as-is 按名查表的同一个根因），另立一批；
+替换产物残留形参无自检；函数模板 `f<>()` 与 `new S<>` 的表达式位置未接；
+外层部分绑定（`test<int, U>` 里 `A = U`）不固化。
+
 ✅ **布尔/字符字面量作 NTTP 常量表达式已完成（BUGS.md B86，docs/learn/76）** ——
 ★ 起点是 `git pull` 后用户要看的 **TODO.md O 组**（远端 2026-12-07 实测登记），
 第 1+2 条正是上一批（learn/75）同一函数的邻居：上批只覆盖「**名字**开头」，
@@ -381,6 +420,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 66 | 对象布局与虚表组统一定稿（TODO §N4，BUGS.md B83/B84） | learn/74 ｜ B83/B84 ｜ tests×3 |
 | 67 | 模板实参的类型/表达式分界（BUGS.md B85） | learn/75 ｜ B85 ｜ tests×3 |
 | 68 | 布尔/字符字面量作 NTTP 常量表达式（BUGS.md B86） | learn/76 ｜ B86 ｜ tests×3 |
+| 69 | 模板实参三处「写了但没人看」（BUGS.md B87） | learn/77 ｜ B87 ｜ tests×4 |
 
 ### 交接状态
 

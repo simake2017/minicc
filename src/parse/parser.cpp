@@ -317,6 +317,8 @@ TypePtr Parser::parseType() {
                 nested->nestedQualifier = qual;
                 if (check(TokenType::Less)) {
                     nested->templateArgs = parseTemplateArgumentList();
+                    // 空表也要记：`T::Inner<>` 是模板 id，不是成员类型名。
+                    nested->hasExplicitArgs = true;
                 }
                 qual = nested;
                 logParse("  [parse:type] ★ nested name: {}\n",
@@ -352,6 +354,9 @@ TypePtr Parser::parseType() {
                 // 实参的类型/值分流及嵌套闭合由 parseTemplateArgumentList 统一处理。
                 if (check(TokenType::Less)) {
                     base->templateArgs = parseTemplateArgumentList();
+                    // `S<>` 与裸 `S` 的实参表都是空 vector，语义却相反（[temp.arg.explicit]）
+                    // —— 空表同样是"写了实参列表"，必须留下这条事实。
+                    base->hasExplicitArgs = true;
                     logParse(
                         "  [parse:type] ★ template-id: {}\n", base->toString());
                 }
@@ -366,6 +371,7 @@ TypePtr Parser::parseType() {
                     nested->nestedQualifier = base;
                     if (check(TokenType::Less)) {
                         nested->templateArgs = parseTemplateArgumentList();
+                        nested->hasExplicitArgs = true;
                     }
                     base = nested;
                     logParse("  [parse:type] ★ nested name: {}\n",

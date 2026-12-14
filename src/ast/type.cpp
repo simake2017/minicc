@@ -349,7 +349,9 @@ std::string Type::toString() const {
             }
             // P3 / NTTP：模板 id（Box<int>、Buf<4>）带上实参打印——人读形态对齐源码书写
             // TemplateArg::toString 已按 kind 分派：类型实参取类型名，值实参取数字。
-            if (templateArgs.empty()) return name;
+            // ★ 空表也要区分 Empty/Absent：`S<>` 印成 `S<>`，裸 `S` 印成 `S` ——
+            //   两者语义相反（模板 id vs 模板名），日志与诊断里不该同形。
+            if (!hasExplicitArgs && templateArgs.empty()) return name;
             std::string s = name + "<";
             for (size_t i = 0; i < templateArgs.size(); i++) {
                 if (i > 0) s += ", ";

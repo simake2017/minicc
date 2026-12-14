@@ -367,6 +367,16 @@ struct Type {
     // 实例化后才成为完整类型"（[temp.inst] 的落地形态）。
     std::vector<TemplateArg> templateArgs;
 
+    // ── 「写过实参列表」的事实（[temp.arg.explicit]）──
+    // Empty ≠ Absent：`S<>` 与裸 `S` 的实参表都是空 vector，语义却相反 ——
+    // 前者是"模板 id，实参表由默认实参补齐"，后者是"模板名，不是类型"。
+    // 故这一事实必须由结构承载，不能靠 templateArgs.empty() 反推。
+    // 对照 clang：`S<>` 建成 TemplateSpecializationType（实参可为空），
+    // 裸 `S` 是另一个 AST 节点，歧义在 AST 层就不存在。
+    // ★ 只有解析"类型位置"的模板实参时才置位；表达式位置的实参表
+    //   （VarExpr::explicitTemplateArgs）另有一套。
+    bool hasExplicitArgs = false;
+
     // ── 嵌套/依赖类型名（`S<int>::type`、`T::type`）──
     // 【写法 ⇒ 两个字段 ⇒ 谁来解】
     //     S<int>::type  ⇒ nestedQualifier=S<int>（半成品）、name="type"

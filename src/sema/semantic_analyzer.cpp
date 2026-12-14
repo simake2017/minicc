@@ -280,7 +280,9 @@ TypePtr SemanticAnalyzer::deduceClassTemplateArgs(const VarDeclStmt& decl) {
     TypePtr t = decl.declaredType;
     // 适用条件（[dcl.type.class.deduct]/1）：裸的类模板名 + 括号直接初始化。
     // 已写实参（MyPtr<int> m(7)）、别名、指针等一律不走 CTAD。
-    if (!t || !t->isClass() || !t->templateArgs.empty() || t->isNestedName()) return t;
+    // ★ 判据是"写过实参列表"而不是"实参非空"：`S<> m(7);` 写的是显式空实参表，
+    //   clang 里它同样不是裸名、不走 CTAD，默认实参由 [temp.param]/12 补齐。
+    if (!t || !t->isClass() || t->hasExplicitArgs || t->isNestedName()) return t;
     if (!m_classTemplates.count(t->name)) return t;
     if (decl.ctorArgs.empty()) return t;
 
@@ -348,6 +350,7 @@ TypePtr SemanticAnalyzer::deduceCtadCore(TypePtr t,
 
             // 指引的 targetArgs 是"用推导结果参数化"的实参表
             TypePtr tid = Type::makeClass(t->name);
+            tid->hasExplicitArgs = true;   // 产物是"实参已推出"的模板 id，须交 resolveType 实例化
             for (auto& ta : g->targetArgs) {
                 tid->templateArgs.push_back(
                     TemplateArg::ofType(resolveType(substituteInType(ta, subst))));
@@ -371,6 +374,7 @@ TypePtr SemanticAnalyzer::deduceCtadCore(TypePtr t,
         if (!tryGuide(params, primary->typeParams, via, subst)) continue;
 
         TypePtr tid = Type::makeClass(t->name);
+        tid->hasExplicitArgs = true;   // 同上：推导出的实参表 ⇒ 模板 id
         for (auto& p : primary->typeParams) {
             tid->templateArgs.push_back(TemplateArg::ofType(subst[p]));
         }
@@ -411,20 +415,43 @@ TypePtr SemanticAnalyzer::expandAliasTemplate(
         }
     }
 
+    // ── 默认实参补齐（[temp.param]/12）：别名模板同样适用 ──
+    // `template<class A = double> using Alias = S<A>;` 的 `Alias<>` 与类模板
+    // `S<>` 是同一件事：空实参表由默认实参补齐。默认值可依赖前面的形参，
+    // 故补齐时先用已绑定的那几位跑一遍替换（与类模板路径同款）。
+    std::vector<TemplateArg> fullArgs = args;
+    for (size_t i = fullArgs.size(); i < decl->templateParams.size(); i++) {
+        const TemplateParam& p = *decl->templateParams[i];
+        if (!p.hasDefault) break;
+        TemplateArg filled = p.defaultArg;
+        if (filled.isType() && filled.type) {
+            TemplateInstantiator::TypeSubstitution prior;
+            for (size_t j = 0; j < i; j++) {
+                prior[decl->templateParams[j]->name] = fullArgs[j];
+            }
+            TypePtr resolved = m_instantiator.substituteType(filled.type, prior);
+            if (resolved != filled.type) filled = TemplateArg::ofType(resolved);
+        }
+        std::cout << std::format(
+            "  [alias] ⤷ default argument filled: '{}' := {}\n",
+            p.name, filled.toString());
+        fullArgs.push_back(filled);
+    }
+
     // ── 实参个数校验（[temp.alias]/2）：必须与形参表一致 ──
     // 同样走软失败通道 —— `Vec<int,int>` 出现在重载候选 / 偏特化模式里时，
     // 应当表现为"该候选不成立"而不是硬错误。
-    if (args.size() != decl->templateParams.size()) {
+    if (fullArgs.size() != decl->templateParams.size()) {
         Sfinae::fail(std::format(
             "[Alias Error] alias template '{}' expects {} argument(s), got {}",
-            name, decl->templateParams.size(), args.size()));
+            name, decl->templateParams.size(), fullArgs.size()));
     }
 
     // ── 逐位绑定：形参名 → 实参（tagged：类型与 NTTP 值混排）──
     TemplateInstantiator::TypeSubstitution subst;
-    for (size_t i = 0; i < args.size(); i++) {
+    for (size_t i = 0; i < fullArgs.size(); i++) {
         const TemplateParam& param = *decl->templateParams[i];
-        const auto& arg   = args[i];
+        const auto& arg   = fullArgs[i];
 
         // kind 校验（[temp.arg]/1）：类型形参收类型实参，非类型形参收值。
         if (param.kind == TemplateParamKind::Type && !arg.isType()) {
@@ -596,7 +623,10 @@ TypePtr SemanticAnalyzer::resolveTypeQualifier(const ExprPtr& expr) {
     if (expr->kind == NodeKind::Var) {
         auto root = std::static_pointer_cast<VarExpr>(expr);
         type = Type::makeClass(root->name);
-        type->templateArgs = root->explicitTemplateArgs;
+        // 表达式位置的实参表在 VarExpr 上，转成类型节点时要把"写过实参列表"
+        // 这条事实一起带过去，否则 resolveType 认不出它是模板 id。
+        type->templateArgs    = root->explicitTemplateArgs;
+        type->hasExplicitArgs = !root->explicitTemplateArgs.empty();
         type = resolveType(type);
     } else if (expr->kind == NodeKind::Member) {
         auto member = std::static_pointer_cast<MemberExpr>(expr);
@@ -606,7 +636,8 @@ TypePtr SemanticAnalyzer::resolveTypeQualifier(const ExprPtr& expr) {
             auto tmpl = m_classTemplates.find(qualifiedName);
             if (tmpl != m_classTemplates.end()) {
                 type = Type::makeClass(qualifiedName);
-                type->templateArgs = member->explicitTemplateArgs;
+                type->templateArgs    = member->explicitTemplateArgs;
+                type->hasExplicitArgs = true;
                 type = resolveType(type);
             }
         } else {
@@ -888,9 +919,13 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
             TypePtr qual = resolveType(type->nestedQualifier);
             std::string qualName = (qual && qual->isClass()) ? qual->name : "?";
             TypePtr member;
-            if (!type->templateArgs.empty()) {
+            // ★ 判据是"写过实参列表"：`Outer<int>::Inner<>` 与 `Inner<char>` 同一条路，
+            //   只是前者的实参表要由默认实参补齐（[temp.param]/12）。用空表反推会把它
+            //   误判成"成员类型名"，于是查 m_classTypes 扑空、报 no type named。
+            if (type->hasExplicitArgs) {
                 auto memberId = Type::makeClass(qualName + "::" + type->name);
-                memberId->templateArgs = type->templateArgs;
+                memberId->templateArgs    = type->templateArgs;
+                memberId->hasExplicitArgs = true;
                 if (m_classTemplates.count(memberId->name)) {
                     member = resolveType(memberId);
                 }
@@ -913,9 +948,11 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
         }
 
         // ── P3：模板 id（Box<int>）→ 按需实例化，产出具体实例类型 ──
-        // 判定条件：携带非空实参，且该名字是已登记的类模板蓝图（m_classTemplates，O(1)）。
-        // （普通已实例化类如 Box_int 实参为空，走下面的符号表替换。）
-        if (!type->templateArgs.empty()) {
+        // 判定条件：写过实参列表（含空的 `Box<>`），且该名字是已登记的类模板蓝图
+        // （m_classTemplates，O(1)）。普通已实例化类如 Box_int 没写过实参表，
+        // 走下面的符号表替换。★ 空表与"没写"必须分开 —— [temp.arg.explicit] 的
+        // `S<>` 是"实参由默认实参补齐"，不是"没给实参"。
+        if (type->hasExplicitArgs) {
             // `N::B<int>` 以完整限定名查模板蓝图；作用域是身份的一部分。
             // 限定查找失败时不能退回另一命名空间中的裸名 B。
             if (!m_aliasTemplates.count(type->name)
@@ -4756,12 +4793,14 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
                     ? TemplateArg::ofType(resolveType(a.type)) : a);
             }
             TypePtr tid = Type::makeClass(tplName);
-            tid->templateArgs = std::move(targs);
+            const bool hadExplicitArgs = !targs.empty();
+            tid->templateArgs    = std::move(targs);
+            tid->hasExplicitArgs = hadExplicitArgs;   // 递归 resolveType 靠它认出模板 id
             // 裸模板名 + 实参表 ⇒ CTAD；否则实例化/解糖。别名解糖的产物可能还是
             // 模板 id，再过一次 resolveType 落地（与 learn/27 的"替换≠实例化"同款）。
-            TypePtr instType = tid->templateArgs.empty()
-                ? deduceCtadCore(tid, argTypes, funcName)
-                : resolveType(tid);
+            TypePtr instType = hadExplicitArgs
+                ? resolveType(tid)
+                : deduceCtadCore(tid, argTypes, funcName);
             instType = resolveType(instType);
             if (!instType || !instType->isClass()) {
                 error(std::format(

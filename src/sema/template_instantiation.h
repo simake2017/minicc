@@ -204,6 +204,12 @@ private:
     // 递归克隆嵌套类并替换外层形参；限定名仍交给 Sema 统一登记。
     ClassDeclPtr cloneNestedClass(const ClassDeclPtr& src,
                                   const TypeSubstitution& subst);
+    // 深拷贝模板形参表，并把默认实参按外层替换表固化（[temp.param]/12）。
+    // 例：内层 `template<class A = T>` 住在外层 `test<T>` 里，T := int 之后
+    // 这一位必须变成 `A = int`，否则 A 会绑到一个悬空的形参名上。
+    std::vector<TemplateParamPtr> cloneTemplateParams(
+        const std::vector<TemplateParamPtr>& params,
+        const TypeSubstitution& subst);
 };
 
 // 实例名清洗（见类内注释；定义在 src/template_instantiation.cpp）
