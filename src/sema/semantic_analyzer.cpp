@@ -4039,6 +4039,13 @@ void SemanticAnalyzer::visit(ExprStmt& stmt) {
 
 // 表达式推导回填 resolvedType，并补齐调用目标、成员偏移及值类别信息。
 // 下游只消费已解析结果；依赖表达式留待模板替换后再分析。
+// ★ 入口刻意不做 `if (expr->resolvedType) return expr->resolvedType;` 短路
+//   （`resolvedType` 是推导【产物】不是缓存）：目前同一节点被推两次只在少数
+//   路径出现（CTAD 的实参字面量，tmpl_51 里有 3 处），代价是多两行 [infer] 日志，
+//   不是错误。要加短路的前提是"没有上下文变了要重推同一节点"—— 模板替换走
+//   cloneExpr 造新节点、全仓没有清空 resolvedType 的地方，所以现在是安全的，
+//   但会刷掉基线（tmpl_51 少 3 行 `[infer] IntLiteral(x) → int`）。
+//   已有短路散落在两处：resolveTypeQualifier 入口、inferCall 推 object 前的守卫。
 TypePtr SemanticAnalyzer::inferType(ExprPtr expr) {
     if (!expr) return nullptr;
 
@@ -4113,6 +4120,7 @@ TypePtr SemanticAnalyzer::inferType(ExprPtr expr) {
             break;   // 不会到达：NodeKind 的表达式种类已全部覆盖
     }
 
+    // 回填点（另一处在 resolveTypeQualifier:656）；入口不据此短路，见函数头注释。
     expr->resolvedType = type;
     return type;
 }
@@ -6062,8 +6070,17 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
         return fieldInfo->type;
     }
 
-    // `obj.count` 与 `obj.A::count` 可指向同一静态成员，均回填全局符号。
-    // 成员来源沿基类查找，读取保留对象表达式副作用；当前模型先查数据再查方法。
+    // [class.static.data] / [expr.ref]：静态数据成员不在 classLayout 里（无偏移、
+    // 不占对象存储），只能按 `类名::成员名` 去全局符号表查 —— 但静态成员允许经
+    // 对象访问，且来源可沿基类链上溯，所以 `d.count` 也要能命中 `B::count`。
+    // ★ 查表顺序：限定成员 → 普通字段 → 【本块】静态成员 → 方法（先查数据再查方法）。
+    // demo（实测，clang++-18 同值）：
+    //     struct B { static int count; };  int B::count = 5;
+    //     struct D : public B { };  D d;  d.count = 7;  return d.count;   ⇒ rc=7
+    //     日志：[member] D.count → int    (static member, 全局符号 B::count)
+    //     struct C { static const int K = 9; };  C c;  return c.K;         ⇒ rc=9
+    //     （类内初始化的 static const 走 lookupStaticConst 折叠成字面量）
+    //   `obj.A::count` 这种限定写法走上面的限定成员分支，不进本块。
     {
         std::vector<std::string> work = {actualType->name};
         std::set<std::string> visited;
