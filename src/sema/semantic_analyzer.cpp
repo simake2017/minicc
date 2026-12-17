@@ -723,55 +723,99 @@ SemanticAnalyzer::VisibleType
 SemanticAnalyzer::lookupVisibleType(const std::string& name) {
     VisibleType hit;
 
-    // 类成员类型从当前类及其外层类查找；模板实例的别名保存在克隆后的成员表中。
-    if (!m_currentClassName.empty()) {
-        std::string cls = m_currentClassName;
-        while (!cls.empty()) {
-            auto cit = m_classDecls.find(cls);
-            if (cit == m_classDecls.end()) break;
-            // ①0 类自身的名字在【本类作用域】内可见（[basic.scope.class]/2.1：
-            // "the name of the class is inserted into the scope of the class itself"）——
-            // `struct A { A* p; };` 里的 A 指本类（自引用指针，常见惯用法）。
-            // 类的【可见名】= 登记名的最后一段（"N::A" ⇒ "A"，"A::B" ⇒ "B"）。
-            //  这一条同时让"嵌套类在自己的作用域里能用裸名指自己"成立。
-            const size_t selfSep = cls.rfind("::");
-            const std::string selfVisible = (selfSep == std::string::npos)
-                ? cls : cls.substr(selfSep + 2);
-            if (selfVisible == name && cit->second->classType) {
-                hit.type = cit->second->classType;
-                hit.level = 1;
-                hit.scope = cls;
-                hit.isSelfClass = true;
-                return hit;
-            }
-            // ①a 类内类型别名（using X = T; / typedef T X;）
-            auto ait = cit->second->typeAliases.find(name);
-            if (ait != cit->second->typeAliases.end() && ait->second) {
-                hit.type = resolveType(ait->second);
-                hit.raw = ait->second;      // 未解糖的别名目标（日志逐字用）
-                hit.level = 1;
-                hit.scope = cls;
-                return hit;
-            }
-            // ①b 嵌套类（[class.nest]）：类作用域里的【类名】也是可见的类型 ——
-            //   `A` 的成员函数里写 `B b;` 里的 B 指 A::B，不是全局 B。
-            //   嵌套类的登记名是【限定名】（"A::B"）⇒ 按 "本类限定名::名字" 配。
-            const std::string qualified = cls + "::" + name;
-            for (auto& nested : cit->second->nestedClasses) {
-                if (nested->name == qualified && nested->classType) {
-                    hit.type = nested->classType;
+    // ── ① 名字表换算登记名（显式声明语境）──
+    // 起点 = 当前正在分析的类（登记名，含模板实例）或当前命名空间 —— 这是
+    // 【声明所在位置】，不是运行到哪；模板实例化在 main 里触发时
+    // m_currentNamespace 是空串，但 m_currentClassName = "N::D_int" 的层链
+    // 外溯仍能回到 "N::"（BUGS.md B90，docs/learn/80）。
+    const std::string start = m_currentClassName.empty() ? m_currentNamespace
+                                                         : m_currentClassName;
+    const std::string registered = m_parseScopes.canonical(name, start);
+
+    auto registeredType = [&](const std::string& reg) -> TypePtr {
+        auto ct = m_classTypes.find(reg);
+        if (ct != m_classTypes.end()) return ct->second;
+        Symbol* sym = m_symbolTable.lookup(reg);
+        if (sym && sym->kind == SymbolKind::Type && sym->type) return sym->type;
+        return nullptr;
+    };
+
+    if (!registered.empty()) {
+        // ── ② 类作用域链分类（level=1 的日志分流：自身类 / 嵌套类 / 别名）──
+        // 层链顺序已由名字表保证（类作用域在内、命名空间在外），这里只把
+        // 命中登记名映射回 VisibleType 的三种既有形状。
+        if (!m_currentClassName.empty()) {
+            std::string cls = m_currentClassName;
+            while (!cls.empty()) {
+                auto cit = m_classDecls.find(cls);
+                if (cit == m_classDecls.end()) break;
+                if (name == unqualifiedName(cls) && registered == cls
+                    && cit->second->classType) {
+                    hit.type = cit->second->classType;
                     hit.level = 1;
                     hit.scope = cls;
-                    hit.isNestedClass = true;
+                    hit.isSelfClass = true;
                     return hit;
                 }
+                const std::string qualified = cls + "::" + name;
+                auto ait = cit->second->typeAliases.find(name);
+                if (ait != cit->second->typeAliases.end() && ait->second
+                    && registered == qualified) {
+                    hit.type = resolveType(ait->second);
+                    hit.raw = ait->second;      // 未解糖的别名目标（日志逐字用）
+                    hit.level = 1;
+                    hit.scope = cls;
+                    return hit;
+                }
+                for (auto& nested : cit->second->nestedClasses) {
+                    if (nested->name == qualified && nested->classType
+                        && registered == qualified) {
+                        hit.type = nested->classType;
+                        hit.level = 1;
+                        hit.scope = cls;
+                        hit.isNestedClass = true;
+                        return hit;
+                    }
+                }
+                cls = cit->second->ownerClassName;   // 沿类作用域链外溯一级
             }
-            cls = cit->second->ownerClassName;   // 沿类作用域链外溯一级
+        }
+
+        // ── ③ 命名空间链 / 全局：沿用既有日志口径 ──
+        // 遮蔽：符号表当前作用域链里若有同名的非类型符号（局部变量/形参/函数），
+        // 它遮蔽外层类型名（[basic.scope.scope]，B37 的 ShadowedByLocalVariable）。
+        // 类作用域命中已在上一步返回 —— 与旧口径一致（类成员先于符号表）。
+        if (Symbol* inner = m_symbolTable.lookup(name);
+            inner && inner->kind != SymbolKind::Type) {
+            return hit;   // level=0：被内层值名遮蔽
+        }
+        // 命中登记名与"命名空间链拼出的候选"相同 ⇒ level 2（命名空间）；
+        // 全局层的裸名 / 全名命中 ⇒ level 3。
+        TypePtr t = registeredType(registered);
+        if (t) {
+            std::string scope = m_currentNamespace;
+            while (true) {
+                const std::string qualified = scope.empty() ? name : scope + "::" + name;
+                if (qualified == registered) {
+                    hit.type = t;
+                    hit.level = scope.empty() ? 3 : 2;
+                    hit.scope = scope;
+                    return hit;
+                }
+                if (scope.empty()) break;
+                const size_t sep = scope.rfind("::");
+                scope = (sep == std::string::npos) ? std::string() : scope.substr(0, sep);
+            }
+            // 声明语境命中了登记名、但拼不出旧式命名空间候选（模板实例化路径）：
+            // 不回退报错，直接交出登记类型。
+            hit.type = t;
+            hit.level = 3;
+            return hit;
         }
     }
 
-    // [basic.lookup.unqual]：从当前命名空间逐级向外查找，再查全局。
-    // 例如 A::B 内可找到外层 A::S；不能只查一层限定前缀。
+    // ── ④ 未进表的类型：兼容兜底，沿用旧口径按源码拼写查符号表 ──
+    // （内置 std shim 等由 registerBuiltins 登记、不在 seed 产物里。）
     std::string scope = m_currentNamespace;
     while (true) {
         const std::string qualified = scope.empty() ? name : scope + "::" + name;
@@ -953,10 +997,13 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
         // 走下面的符号表替换。★ 空表与"没写"必须分开 —— [temp.arg.explicit] 的
         // `S<>` 是"实参由默认实参补齐"，不是"没给实参"。
         if (type->hasExplicitArgs) {
-            // `N::B<int>` 以完整限定名查模板蓝图；作用域是身份的一部分。
+            // 模板名换算：`D` 在命名空间 N 里先换成登记名 `N::D`，再查蓝图表。
+            // 蓝图表键是全限定名 —— 短名直查会误报 `no template named 'D'`
+            // （BUGS.md B90，docs/learn/80）。作用域仍是身份的一部分：
             // 限定查找失败时不能退回另一命名空间中的裸名 B。
-            if (!m_aliasTemplates.count(type->name)
-                && !m_classTemplates.count(type->name)) {
+            const std::string tplName = canonicalQualifiedName(type->name);
+            if (!m_aliasTemplates.count(tplName)
+                && !m_classTemplates.count(tplName)) {
                 if (auto sep = type->name.rfind("::");
                     sep != std::string::npos) {
                     const std::string scope = type->name.substr(0, sep);
@@ -974,7 +1021,7 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
             // ── 别名模板 id X<int>（[temp.alias]）──
             //  必须排在类模板分支【前面】：别名与类模板在语法上长得一模一样
             // （都是 名字<实参>），只能靠注册表区分。先问别名表，命中即解糖。
-            if (m_aliasTemplates.count(type->name)) {
+            if (m_aliasTemplates.count(tplName)) {
                 std::vector<TemplateArg> args;
                 args.reserve(type->templateArgs.size());
                 for (size_t i = 0; i < type->templateArgs.size(); i++) {
@@ -983,7 +1030,7 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                     // NTTP 值实参原样带过。
                     if (arg.isType()) {
                         // NTTP 位裸名字按蓝图形参种类解析为编译期常量，如 `BufA<k>`。
-                        const auto& aParams = m_aliasTemplates[type->name]->templateParams;
+                        const auto& aParams = m_aliasTemplates[tplName]->templateParams;
                         const TemplateParam* fp =
                             (i < aParams.size()) ? aParams[i].get() : nullptr;
                         if (fp && fp->kind == TemplateParamKind::NonType
@@ -1006,7 +1053,7 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                 }
                 std::cout << std::format(
                     "  [sema:alias] 遇到别名模板 id {}<...> ⇒ 解糖\n", type->name);
-                return expandAliasTemplate(type->name, args);
+                return expandAliasTemplate(tplName, args);
             }
             // ── 实参里还有没绑定的模板形参 ⇒ 保持依赖，不实例化 ──
             //  硬去实例化会拿 TemplateParam 当模板实参造出一个名叫 `Box_T` 的【假实例】
@@ -1019,16 +1066,16 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                     type->toString());
                 return type;
             }
-            if (m_classTemplates.count(type->name)) {
+            if (m_classTemplates.count(tplName)) {
                 // 实参先递归解析（实参本身可能是模板 id：Box<Box<int>>）
-                TypePtr tid = Type::makeClass(type->name);
+                TypePtr tid = Type::makeClass(tplName);
                 tid->templateArgs.reserve(type->templateArgs.size());
 
                 // 形参表（逐位判"这一位期望什么"）—— 模板模板位要特殊对待：
                 // Parser 把实参位的 `Box` 建成了 Class("Box") 类型节点，若直接送
                 // resolveType，会撞上"裸类模板名不能当类型"的报错。故先看形参位。
                 const std::vector<TemplateParamPtr>* fps = nullptr;
-                if (auto ptIt = m_classTemplates.find(type->name);
+                if (auto ptIt = m_classTemplates.find(tplName);
                     ptIt != m_classTemplates.end()) {
                     fps = &ptIt->second->templateParams;
                 }
@@ -1049,10 +1096,12 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                             // 模板模板实参要求模板名；`Wrap<int>` 和 `Wrap<Box<int>>` 不能代替 `Wrap<Box>`。
                             // 提前区分种类，避免把普通类型或具体特化伪装成模板蓝图。
                             const std::string& tn = arg.type ? arg.type->name : std::string();
+                            const std::string tnReg =
+                                tn.empty() ? tn : canonicalQualifiedName(tn);
                             if (!arg.type || !arg.type->isClass() || tn.empty()
                                 || !arg.type->templateArgs.empty()   // ②：带实参的 id 是类型不是模板名
-                                || (!m_classTemplates.count(tn)
-                                    && !m_aliasTemplates.count(tn))) {
+                                || (!m_classTemplates.count(tnReg)
+                                    && !m_aliasTemplates.count(tnReg))) {
                                 error(std::format(
                                     "template argument {} for '{}' ('{}') must be a class "
                                     "template, but '{}' is not a template",
@@ -1065,7 +1114,7 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                                 "【模板名】处理（[temp.arg.template]）\n",
                                 i + 1, arg.type ? arg.type->name : "?");
                             tid->templateArgs.push_back(
-                                TemplateArg::ofTemplate(arg.type ? arg.type->name : ""));
+                                TemplateArg::ofTemplate(tnReg));
                             continue;
                         }
                         // NTTP 位的裸名字需由 Sema 区分类型与常量，如 `Buf<k>` 中的 constexpr k。
@@ -1095,14 +1144,15 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
                 // （只有"带实参的类模板 id"走到这里；别名模板走另一条分支）
                 return getOrInstantiateClass(tid, SourceLocation{});
             }
-        } else if (m_classTemplates.count(type->name) ||
-                   m_aliasTemplates.count(type->name)) {
+        } else if (m_classTemplates.count(canonicalQualifiedName(type->name)) ||
+                   m_aliasTemplates.count(canonicalQualifiedName(type->name))) {
             // ── 裸类模板名 / 裸别名模板名（[temp.arg.explicit]）──
             // `Box b;` 不带实参：蓝图不是类型，不能当类名解析。此处早期报错，
             // 而不是放行未解析类型到使用期才报 'Class not declared'（诊断不指向根因）。
             // 对照 clang：use of class template 'Box' requires template arguments。
             // 别名模板同理：`Vec v;` 在 clang 里也是同一句诊断。
-            bool isAlias = m_aliasTemplates.count(type->name) != 0;
+            bool isAlias =
+                m_aliasTemplates.count(canonicalQualifiedName(type->name)) != 0;
             error(std::format("'{}' is {} {} template; provide template "
                               "arguments (e.g. {}<int>)",
                               type->name, isAlias ? "an" : "a",
@@ -1150,7 +1200,17 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
             sym->type != type) { // 指针不相同说明指向的不是同一个对象
             return sym->type;
         }
-        if (hit.type) return hit.type;   // level 3 = 全局（lookupVisibleType 的兜底）
+        if (hit.type) {
+            // 相对限定名（`B::C`）经名字表直接命中登记名（`A::B::C`）——
+            // 旧路径这里会落进下方嵌套名分支并打同一行日志；为保持既有可观测
+            // 形状，补打同一行（只在此处，不改变分派结果）。
+            if (hit.type->isClass() && type->name.find("::") != std::string::npos
+                && hit.type->name != type->name) {
+                std::cout << std::format("  [sema:nested] {} ⇒ {}\n",
+                    type->name, hit.type->name);
+            }
+            return hit.type;   // level 3 = 全局（lookupVisibleType 的兜底）
+        }
 // ── 限定名类型 `Q::member`（嵌套类 / 类内类型别名）──
 // 限定者先解析成【类型】，再在它的成员表里查成员类型（findMemberType）。
 // 查不到 ⇒ clang 的 "no type named 'member' in 'Q'"（逐字对齐）。
@@ -1444,15 +1504,59 @@ void SemanticAnalyzer::seedNameScopes(const std::vector<DeclPtr>& decls) {
             // 类模板的蓝图也是类作用域（模板形参域对名字登记透明，不必单开一层）。
             auto tmpl = std::static_pointer_cast<TemplateDecl>(decl);
             if (tmpl->classTemplate) seedClassScope(tmpl->classTemplate);
+            // 别名模板：名字是类型名（解糖后），进表供 canonical 解析。
+            if (tmpl->aliasTemplate)
+                m_parseScopes.declare(unqualifiedName(tmpl->aliasTemplate->aliasName),
+                                      ScopeBit::Type | ScopeBit::Template);
+        } else if (decl->kind == NodeKind::TypeAlias) {
+            auto alias = std::static_pointer_cast<TypeAliasDecl>(decl);
+            m_parseScopes.declare(unqualifiedName(alias->aliasName), ScopeBit::Type);
         }
     }
 }
 
-// 一个类（含其嵌套类）的作用域名字。名字用裸名 —— openScope 自己拼路径。
+// 一个类（含其嵌套类、类内别名）的作用域名字。名字用裸名 —— openScope 自己拼路径。
 void SemanticAnalyzer::seedClassScope(const ClassDeclPtr& cls) {
     m_parseScopes.openScope(ScopeKind::Class, unqualifiedName(cls->name), ScopeBit::Type);
+    for (const auto& aliasName : cls->typeAliasOrder)
+        m_parseScopes.declare(aliasName, ScopeBit::Type);
+    for (const auto& [aliasName, _] : cls->typeAliases) {
+        // 兼容 typeAliases 有键但未进 typeAliasOrder 的构造路径（幂等位并集）。
+        if (std::find(cls->typeAliasOrder.begin(), cls->typeAliasOrder.end(),
+                      aliasName) == cls->typeAliasOrder.end())
+            m_parseScopes.declare(aliasName, ScopeBit::Type);
+    }
     for (const auto& nested : cls->nestedClasses) seedClassScope(nested);
     m_parseScopes.leave();
+}
+
+// 实例化产物的类作用域补登：克隆类没有经过解析期的 openScope / seed，
+// 它的嵌套类与类内别名须在 processClassDecl 里按【登记路径】写进名字表。
+// demo：`namespace N { template<class T> struct D { struct E{}; E e; }; }` 的
+//   实例 `N::D_int` ⇒ 在 "N::D_int::" 层登记 E（scopePath "N::D_int::E::"）、
+//   类内别名；这样字段类型短名 `E` 从起点 "N::D_int" 外溯时可命中。
+void SemanticAnalyzer::registerClassScopeNames(const ClassDeclPtr& cls) {
+    if (!cls || cls->name.empty()) return;
+    const std::string scopePath = cls->name + "::";
+    for (const auto& aliasName : cls->typeAliases) {
+        m_parseScopes.declareInPath(scopePath, aliasName.first, ScopeBit::Type);
+    }
+    for (const auto& nested : cls->nestedClasses) {
+        const std::string bare = unqualifiedName(nested->name);
+        const std::string childPath = scopePath + bare + "::";
+        m_parseScopes.declareInPath(scopePath, bare, ScopeBit::Type, childPath);
+        registerClassScopeNames(nested);
+    }
+    // 类自身的名字登记到所属外层作用域（子对象/嵌套引用外溯时可用）。
+    const size_t sep = cls->name.rfind("::");
+    const std::string ownerPath = (sep == std::string::npos)
+        ? std::string() : cls->name.substr(0, sep);
+    const std::string tail = (sep == std::string::npos)
+        ? cls->name : cls->name.substr(sep + 2);
+    // 仅当外层是命名空间/全局或已登记的作用域时补登，避免把局部类的名字塞进全局。
+    if (ownerPath.empty() || m_parseScopes.hasScopePath(ownerPath)) {
+        m_parseScopes.declareInPath(ownerPath, tail, ScopeBit::Type, scopePath);
+    }
 }
 
 // 类布局示例：多态基类保留 vptr，派生字段放在基类子对象之后；偏移统一由布局计算产生。
@@ -2026,9 +2130,13 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
 
     // 嵌套类先于外层字段/方法处理，使 `struct A { struct B {}; B b; };` 中 B 可见。
     // 限定名字由 processClassDecl 统一生成，克隆处不重复拼接。
+    // 先把嵌套类名字统一前缀化并补登名字表（实例化产物也要进表），再逐个递归处理。
     for (auto& nested : decl->nestedClasses) {
         nested->ownerClassName = decl->name;      // 类作用域链的一环（外溯用）
         nested->name = decl->name + "::" + nested->name;
+    }
+    registerClassScopeNames(decl);
+    for (auto& nested : decl->nestedClasses) {
         processClassDecl(nested);
     }
 
@@ -4587,13 +4695,10 @@ TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
             m_inferDepth--;
         }
         TypePtr objType = memberCallee->object->resolvedType;
-        // 对象类型归一（[expr.ref]）：指针剥一层、引用剥一层、const 剥掉。
-        // ★ 只剥指针是不够的 —— `declval<T>()` 给的是 `T&&`，`C& r; r.m()` 给的是
-        //   `C&`，它们都不是 class，主路判据落空就会掉进"无择优"的兜底路径。
-        //   inferMember 早就按这三步归一了，调用入口没有理由用另一套。
-        if (objType && objType->isPointer())   objType = objType->pointeeType;
-        if (objType && objType->isReference()) objType = objType->referencedType;
-        if (objType && objType->isConst())     objType = objType->stripConst();
+        // 对象类型归一（[expr.ref]）：与 inferMember 共用 normalizeObjectType。
+        // ★ 调用入口对指针一律解一层（与旧行为一致），引用 / const 由循环剥净 ——
+        //   `declval<T>()` 的 `T&&`、`const C* const` 的指针外层 const 都靠循环落回类。
+        objType = normalizeObjectType(objType, /*derefPointer=*/true);
         if (objType && objType->isClass()) memberCallClass = objType->name;
     } else if (calleeVar && !callQualifierClass.empty()) {
         memberCallClass = callQualifierClass;
@@ -5925,6 +6030,28 @@ FuncDeclPtr SemanticAnalyzer::findMethodInHierarchy(const std::string& className
     return nullptr;
 }
 
+// [expr.ref]：对象类型归一 —— 剥引用 / 剥 const 可任意多层，指针只解一层
+// （derefPointer 用完即置假：`C** p; p->v` 只能解到 `C*`，再深就是错的）。
+// 循环而不是单趟三步：`const C* const p` 是 Const(Pointer(Const(C)))，
+// 单趟在箭头那一步看不到指针（外层是 const），剥出指针后又没人回头解引用。
+// demo：Const(Pointer(Const(C))) + arrow ⇒ C；LRef(Const(C)) ⇒ C。
+TypePtr SemanticAnalyzer::normalizeObjectType(TypePtr type, bool derefPointer) {
+    TypePtr t = type;
+    while (t) {
+        if (t->isReference()) {
+            t = t->referencedType;
+        } else if (t->isConst()) {
+            t = t->stripConst();
+        } else if (derefPointer && t->isPointer()) {
+            t = t->pointeeType;
+            derefPointer = false;
+        } else {
+            break;
+        }
+    }
+    return t;
+}
+
 // 成员字段访问回填类型和字节偏移；成员方法访问保留声明，供调用阶段继续择优。
 TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
     if (expr.isTypeAccess) {
@@ -5958,24 +6085,10 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
         error("Cannot access member of null type", expr.location);
     }
 
-    // 解引用指针
-    TypePtr actualType = objType;
-    if (expr.isArrow && objType->isPointer()) {
-        actualType = objType->pointeeType;
-    }
-
-    // 成员访问前剥除引用包装，以被绑定对象的类类型进行字段与方法查找。
-    if (actualType && actualType->isReference()) {
-        actualType = actualType->referencedType;
-    }
-
-    // ── 剥顶层 const：成员【查找】不受对象 cv 限定影响（[class.mfct.non-static]
-    //   里 const 只管写检查，写检查未做 —— ROADMAP 已列）；`const ClassA a; a.v`
-    //   查的是 ClassA 的 v。不剥 ⇒ Const(Class) 的 isClass() 为假，误报
-    //   "Cannot access member on non-class type 'const ClassA'"（拒收合法程序）。
-    if (actualType && actualType->isConst()) {
-        actualType = actualType->stripConst();
-    }
+    // 对象类型归一（[expr.ref]）：`->` 解一层指针，引用与 const 剥掉（可多层）。
+    // 成员【查找】不受对象 cv 限定影响（[class.mfct.non-static] 里 const 只管写
+    // 检查，写检查未做 —— ROADMAP 已列）；`const ClassA a; a.v` 查的是 ClassA 的 v。
+    TypePtr actualType = normalizeObjectType(objType, expr.isArrow);
 
     if (!actualType || !actualType->isClass()) {
         error(std::format("Cannot access member '{}' on non-class type '{}'",

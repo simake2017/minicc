@@ -5397,3 +5397,103 @@ tmpl_84/85 纳入）。
 `lang__test_basics_07` 的 `via 'A'` 行是它外显）；`inferCall` 与 `inferMember`
 各有一份剥 ptr/ref/const，待收口成 `normalizeObjectType()`；
 `findMethodInClass` 的个数判据是精确相等，默认实参形参的少参调用会被判死。
+
+## B89. 对象类型归一是固定顺序单趟：`const C* const p; p->v` 被拒收（✅ 已修）
+
+- severity: medium（合法程序被拒收；诊断文案 `non-class type 'const C*'` 把"指针没解"说成"不是类"，不指向根因） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`normalizeObjectType` / `inferMember` / `inferCall`）、
+  `src/sema/semantic_analyzer.h`、docs/learn/79
+
+**现象**（都跟 clang++-18 对拍）：
+
+| 写法 | 类型树（本仓） | clang | 修前 minicc |
+|---|---|---|---|
+| `const C* const p; p->v` | `Const(Pointer(Const(C)))` | 合法 | ❌ `Cannot access member 'v' on non-class type 'const C*'` |
+| `C* const p; p->v` | `Const(Pointer(C))` | 合法 | ❌ `non-class type 'C*'` |
+| `const C* p; p->v` | `Pointer(Const(C))` | 合法 | 合法（单趟恰好够） |
+| `const C& r; r.v` | `LRef(Const(C))` | 合法 | 合法 |
+| `C** pp; pp->v` | `Pointer(Pointer(C))` | ill-formed | ❌ `non-class type 'C*'`（正确） |
+
+**病灶**：learn/78 补的对象归一三步是**固定顺序的单趟**（箭头 → 引用 → const）。
+`Const(Pointer(Const(C)))` 的外层是 Const，"箭头解指针"那步看不到指针；剥出
+`Pointer(Const(C))` 之后解引用那步已经过去，没人回头 ⇒ 误报"非类"。
+同时 `inferCall` 与 `inferMember` 各有一份三步归一（learn/78 §7 的遗留）。
+
+**修法**：
+
+- 新增 `SemanticAnalyzer::normalizeObjectType(TypePtr type, bool derefPointer)`：
+  循环剥引用 / 剥 const，指针在 `derefPointer` 为真时**只解一层**并置假；
+  `inferMember` 传 `expr.isArrow`，`inferCall` 恒传 `true`（与旧行为一致）。
+- 两个入口原有的手写三步删除，改调这一个函数（判据收口成一份）。
+
+**验证**：单测 `MemberObjectNormalize.*` 4 例（`const C* const` 字段访问 /
+`C* const` 字段访问 / `const C&` 回归 / `const int` 与 `C**` 仍报原诊断）；
+集成正例 tmpl_87（rc=63，六项：四形态字段 + 两形态成员调用，双对拍 clang）+
+负例 `test_basics_63`（rc=1，诊断 `Cannot access member 'v' on non-class type 'C*'`）；
+突变 2/2 两侧全红（`tools/verify-object-normalize-mutations.py`：
+循环退回单趟 ⇒ tmpl_87 出现 `non-class type` 诊断（`has-not`）/
+`derefPointer = false;` 去掉 ⇒ 负例 63 的诊断消失（`has`））。
+ctest 566 → **570**；集成基线 209 → **211** 份，既有 209 份**逐字节零漂移**。
+
+★ **边界**：`const C* const p = &c;` 初始化仍拒收（缺资格转换 `C* → const C*`，
+但函数实参路径可过）；B64（`makeConst` 不归一"别名到引用"）仍在；const 写权限
+检查未做（归一只管"是哪个类"）。
+
+## B90. 类型名解析按运行期命名空间拼串：模板实例内短名类型 / 命名空间短名模板 id 落空（✅ 已修）
+
+- severity: high（合法程序被拒收；模板实例在 `main` 按需触发时 `m_currentNamespace` 为空，字段/方法体里的短名 `C` / `Inner` 一律报 `unknown type name`；诊断不指向根因） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`lookupVisibleType` / `resolveType` / `seedNameScopes` / `seedClassScope` / `registerClassScopeNames` / `processClassDecl`）、
+  `src/sema/parse_scope.h` / `parse_scope.cpp`（`declareInPath`）、docs/learn/80
+
+**现象**（全部与 clang++-18 对拍，修前均 rc=1）：
+
+| 形态 | clang | 修前 minicc |
+|---|---|---|
+| `namespace N { struct C{}; template<class T> struct D { C c; }; }` + `N::D<int>`（q1） | 合法 rc=5 | ❌ `unknown type name 'C'` |
+| `A::B::C` + `A::B::D<int>` 字段短名 `C`（r4） | 合法 rc=5 | ❌ 同上 |
+| `Outer { struct Inner{}; template<class T> struct Box { Inner i; }; }`（r1） | 合法 rc=3 | ❌ `unknown type name 'Inner'` |
+| 命名空间模板方法体里短名 `C local;`（r2） | 合法 rc=3 | ❌ 同上 |
+| 字段写全 `N::C`（r3） | 合法 rc=5 | ✅ rc=5 |
+| `namespace N { template<class T> struct D{}; D<int> d; }`（s2） | 合法 rc=3 | ❌ `no template named 'D'` |
+| 模板实例内嵌套类短名 `E e;`（e2） | 合法 rc=7 | ❌ |
+| 模板实例类内别名短名 `using X = C; X c;`（e3） | 合法 rc=4 | ❌ |
+
+**病灶**：`resolveType` / `lookupVisibleType` 用运行期成员 `m_currentNamespace` /
+`m_currentClassName` 拼候选名查表；模板实例化在 `main` 里按需触发时
+`m_currentNamespace` 是空串，而克隆类的登记名已是全限定 `N::D_int`。短名 `C`
+拼不出 `N::C`。根因和 learn/68/69/71 同族：**名字解析应按声明语境（表 + 起点层）
+求登记名，不该依赖"当前编译到哪"**。另外 `m_classTemplates` / `m_aliasTemplates`
+的键是全限定名，裸用源码拼写 `D<int>` 查不到；克隆实例没走解析期 `openScope`，
+它的嵌套类 / 类内别名也不在名字表里。
+
+**修法**：
+
+- `lookupVisibleType` 内核改调 `ParseScopeTable::canonical(name, start)`：
+  `start = m_currentClassName.empty() ? m_currentNamespace : m_currentClassName`
+  （显式声明语境），`VisibleType` 的 `level/scope/isSelfClass/isNestedClass` 及
+  `[sema:self]` / `[sema:nested]` / `[sema:alias]` / `[resolve]` 日志形状保留；
+  非类命中前先查符号表局部值名遮蔽（保住 B37 `ShadowedByLocalVariable`）；
+  类作用域分类要求 `name == unqualifiedName(cls)`（防误打 `[sema:self]`）；
+  表里查不到保留旧符号表兜底。
+- `resolveType` 的模板 id / 裸模板名 / 模板模板实参名先经
+  `canonicalQualifiedName` 换算，再查 `m_classTemplates` / `m_aliasTemplates`；
+  诊断文案仍写用户源码拼写。
+- 表补齐：`seedNameScopes` 加 `TypeAlias` / `aliasTemplate`；`seedClassScope`
+  加类内 `typeAliases`；新增 `ParseScopeTable::declareInPath`（按登记路径补登，
+  不改当前栈）；新增 `SemanticAnalyzer::registerClassScopeNames(cls)`，在
+  `processClassDecl` 里把嵌套类 / 类内别名补登进 `cls->name + "::"` 层
+  （覆盖模板实例 `N::D_int` 这种程序内部造出来的作用域）。
+- 相对限定名 `B::C` 在 level 3 返回处补打 `[sema:nested] B::C ⇒ A::B::C`，
+  保住 basics_51 日志。
+
+**验证**：单测 `TypeNameScope.*` 9 例（q1 / r4 / r1 / r2 方法体 / s2 / e2 / e3 /
+写全不变 / 未知名拒收）；集成正例 tmpl_88（rc=127，八项合一，双对拍 clang）+
+负例 `test_basics_64`（rc=1，诊断 `unknown type name 'NoSuch'`）；突变 3/3 两侧全红
+（`tools/verify-type-name-scope-mutations.py`：声明语境起点退回 `m_currentNamespace`
+⇒ tmpl_88 出现 `unknown type name 'Inner'`（`has-not`）/ 模板名不换算 ⇒
+`no template named 'D'` / 不补登实例作用域 ⇒ `unknown type name 'Inner'`）。
+ctest 570 → **579**；集成基线 211 → **213** 份，既有 211 份**逐字节零漂移**。
+
+★ **边界**：`using` 指令 / `inline namespace` / 命名空间别名不进表；命名空间内块
+作用域裸变量可见性（B37 旧账）；类外定义限定者链（B60 族）；函数模板限定名调用；
+枚举项/成员名进表；模板实例命名方式不变（`N::D_int`）。

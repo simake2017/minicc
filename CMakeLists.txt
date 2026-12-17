@@ -119,6 +119,8 @@ add_executable(unit_tests
     tests/unit/test_const_fold_literals.cpp
     tests/unit/test_empty_template_args.cpp
     tests/unit/test_member_call_arity.cpp
+    tests/unit/test_member_object_normalize.cpp
+    tests/unit/test_type_name_scope.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp

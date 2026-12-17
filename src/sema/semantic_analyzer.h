@@ -500,6 +500,11 @@ private:
     //   别名与枚举项不是作用域名字，不进这张表。
     void seedNameScopes(const std::vector<DeclPtr>& decls);
     void seedClassScope(const ClassDeclPtr& cls);
+    // 把类作用域里的成员名（嵌套类 / 类内类型别名）补登进名字表：
+    //   seedClassScope 负责源码里的类；模板实例化造出的克隆类（`N::D_int`）
+    //   没经过解析期 / seed，须在 processClassDecl 里就地补登，否则实例内的
+    //   短名（嵌套类、别名）在层链外溯时找不到。
+    void registerClassScopeNames(const ClassDeclPtr& cls);
     // 这个名字声明过吗（任意 kind：变量/函数/类型）——裸名声明裁决的第二问。
     bool isNameDeclared(const std::string& name);
     // 这个名字是【可见的模板名】吗（类模板 / 别名模板蓝图）——
@@ -618,6 +623,10 @@ private:
     TypePtr inferCall(CallExpr& expr);
     // 成员访问 obj.x / p->x：字段查布局表(得偏移)，方法查类声明
     TypePtr inferMember(MemberExpr& expr);
+    /** 成员访问/成员调用的对象类型归一（[expr.ref]）：剥引用 / 剥 const 可任意
+     *  多层，derefPointer 时只解一层指针。一份判据供 inferMember 与 inferCall 共用。
+     *  demo：Const(Pointer(Const(C))) + arrow ⇒ C（`const C* const p; p->v`）。 */
+    static TypePtr normalizeObjectType(TypePtr type, bool derefPointer);
 
     // 类成员查找原语统一基类遍历与签名匹配规则。
     /** 在【单个类】的方法表里按名字找方法；arity < 0 表示不看参数个数。

@@ -52,6 +52,14 @@ public:
     // 例：template<class T> struct Box 的 Box 登记到外层，而 T 留在形参层。
     std::string openScope(ScopeKind kind, const std::string& name, unsigned bits);
 
+    // 按【登记路径】补登一个名字（不改当前作用域栈）：
+    //   实例化产物（`N::D_int::`）等程序内部造出来的作用域名，没有经过解析期的
+    //   openScope，由调用方在实例化时把它的成员/别名补进持久上下文。
+    // path 是作用域路径（"N::" / "N::D_int::" / 空串 = 全局），scopePath 非空表示
+    // 该名字自身引入一个新的作用域（类名/命名空间名）。
+    void declareInPath(const std::string& path, const std::string& name,
+                       unsigned bits, const std::string& scopePath = {});
+
     // ── 查询 ──
     // 分类：沿作用域链内→外，**首命中即返回**（clang LookupParsedName 的
     // "内层遮蔽外层"）。0 = 未声明。

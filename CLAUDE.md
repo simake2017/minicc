@@ -41,6 +41,71 @@
 
 ### 最近批次（完整记录）
 
+✅ **类型名解析收口到作用域表已完成（BUGS.md B90，docs/learn/80）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:1144` 与 `:2238` 问「**符号表里应该是全限定名
+比如 A::B::C，这里的 type->name 应该只是个短名**」，顺着查实 `resolveType` /
+`lookupVisibleType` 用运行期 `m_currentNamespace` 拼候选名，模板实例在 `main` 按需
+触发时它是空串 ⇒ 字段 / 方法体里的短名 `C`、`Inner` 全报 `unknown type name`
+（探针 q1 / r1 / r2 / r4 全失败，r3 写全 `N::C` 恰好过）；用户追一句「**这个
+lookupVisibleType 感觉不是很好，是不是 parse_scope.cpp:213 那种方式更合理**」——
+`ParseScopeTable::canonical(spelled, startPath)` 的层链外溯正是声明语境口径。
+① **病灶**：解析类型名靠"当前编译到哪"（运行期状态）而不是"声明在哪"（声明语境）；
+模板名 `D<int>` 直接拿源码拼写查全限定键表；克隆实例 `N::D_int` 没走解析期
+`openScope`，嵌套类 / 类内别名不在表里。
+② **修法**：`lookupVisibleType` 内核改调 `canonical(name, start)`，起点
+`start = m_currentClassName.empty() ? m_currentNamespace : m_currentClassName`；
+`VisibleType` 字段与既有日志形状保留（类作用域分类要求裸名、非类命中前查符号表
+遮蔽、level 3 相对限定名补打 `[sema:nested]` 保住 basics_51）；`resolveType` 的
+模板 id / 裸模板名 / 模板模板实参名先 `canonicalQualifiedName` 换算再查
+`m_classTemplates` / `m_aliasTemplates`；表补齐别名（`seedNameScopes` 加
+`TypeAlias` / `aliasTemplate`，`seedClassScope` 加类内 `typeAliases`）+ 新增
+`ParseScopeTable::declareInPath(path, name, bits, scopePath)` + 新增
+`registerClassScopeNames(cls)`（`processClassDecl` 里把嵌套类 / 类内别名补登进
+`cls->name + "::"` 层）。
+③ **沿途两个回归**：新 lookup 先命中全局类 `S` 忽略局部变量遮蔽 ⇒ 在非类命中前查
+符号表保住 B37 `ShadowedByLocalVariable`；带限定拼写 `N::InnerS` 触发多余
+`[sema:self]` ⇒ self 判据加裸名要求。
+④ **clang 对照**：`SemaLookup.cpp:LookupUnqualified` / `LookupQualifiedName`
+（沿 `DeclContext*` / `Scope` 链，声明自带词法上下文）/
+`SemaTemplate.cpp:CheckTemplateIdType` / `SemaDecl.cpp:PushOnScopeChains`。
+测试 `TypeNameScope.*` **9 例**（q1 / 两层命名空间 / 外层类嵌套类型 / 方法体 /
+短名模板 id / 实例嵌套类 / 实例类内别名 / 写全不变 / 未知名拒收）+ 集成 tmpl_88
+（rc=**127**，八项合一，双对拍 clang）+ 负例 `test_basics_64`（rc=1，诊断
+`unknown type name 'NoSuch'`）。突变 **3/3** 两侧全红
+（`tools/verify-type-name-scope-mutations.py`：起点退回 `m_currentNamespace` ⇒
+tmpl_88 出现 `unknown type name 'Inner'`（`has-not`，★ 是 `Inner` 不是 `C` ——
+`N::S` 里 `D<int>` 在命名空间语境先实例化并命中缓存，`E<int>` 的 `Inner` 才是
+第一个必须有声明语境的短名）/ 模板名不换算 ⇒ `no template named 'D'` /
+不补登实例作用域 ⇒ `unknown type name 'Inner'`）。
+ctest 570 → **579**；集成 211 → **213** 份，**既有 211 份逐字节零漂移**。
+★ **边界**：`using` 指令 / `inline namespace` / 命名空间别名不进表；命名空间内块
+作用域裸变量可见性（B37 旧账）；类外定义限定者链（B60 族）；函数模板限定名调用；
+枚举项 / 成员名进表；模板实例命名方式不变（`N::D_int`）。
+
+✅ **对象类型归一改循环 + 收口 normalizeObjectType() 已完成（BUGS.md B89，docs/learn/79）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:5968` 问「**成员解析是不是应该先判断 const
+再判断 reference，我看 parseType 都是将 const 放在最外面**」，核对后确认 `const C&`
+在 learn/23 之后是 `Reference(Const(C))`（const 在引用**里面**），原来先剥引用
+再剥 const 的顺序是对的；用户追一句「**对于 const C* const 呢？**」——
+`Const(Pointer(Const(C)))`：外层 const 让「箭头解指针」那步落空，剥出
+`Pointer(Const(C))` 时解引用那步已经过去 ⇒ 报
+`Cannot access member 'v' on non-class type 'const C*'`（clang 合法）。
+① **病灶**：三步归一（箭头 → 引用 → const）是**固定顺序的单趟**，剥壳顺序可以
+任意交错就必须做成循环；顺手收口 B88 遗留的「`inferCall` / `inferMember` 各有一份」。
+② **修法**：新增 `SemanticAnalyzer::normalizeObjectType(type, derefPointer)` ——
+循环剥引用 / 剥 const，指针在 `derefPointer` 为真时只解一层**并置假**
+（`C** pp; pp->v` 必须停在 `C*` 继续报错）；`inferMember` 传 `expr.isArrow`，
+`inferCall` 恒传 `true`，两个入口改调同一份。
+测试 `MemberObjectNormalize.*` **4 例**（`const C* const` / `C* const` / `const C&`
+回归 / `const int` 与 `C**` 仍报原诊断）+ 集成 tmpl_87（rc=**63**，四形态字段 +
+两形态成员调用，双对拍 clang）+ 负例 `test_basics_63`（rc=1，`on non-class type 'C*'`）。
+突变 **2/2** 两侧全红（`tools/verify-object-normalize-mutations.py`：两条观测方向相反 ——
+循环退回单趟 ⇒ tmpl_87 出现 `non-class type` 诊断，`has-not` / `derefPointer = false;`
+去掉 ⇒ 负例 63 诊断消失、rc 1→0，`has`）。
+ctest 566 → **570**；集成 209 → **211** 份，**既有 209 份逐字节零漂移**。
+★ **边界**：`const C* const p = &c;` 初始化仍拒收（缺资格转换 `C* → const C*`，但函数
+实参路径可过）/ B64（`makeConst` 不归一别名到引用）仍在 / const 写权限检查未做。
+
 ✅ **成员调用入口两条前置判据已完成（BUGS.md B88，docs/learn/78）** ——
 ★ 起点是用户指着 `semantic_analyzer.cpp:4462` 问的那句「**这个地方如果推导出是右值，
 然后比如对于 test_tmpl_35_void_t_detect.cpp:77 这种，后面是什么表达式**」，追问
@@ -182,59 +247,6 @@ BUGS.md B85。
 Binary/Unary/Conditional/Comma/常量变量）/ 诊断位置 `1:1`（`Type`·`TemplateArg` 无 location
 字段）/ `Box<a > b>` 仍按类型读（要比较就加括号）。
 
-✅ **对象布局与虚表组统一定稿已完成（TODO §N4，BUGS.md B83/B84，docs/learn/74）** ——
-★ 起点是用户点名「昨天提交的 TODO 实现一下」= TODO.md §N4 四条。落地时先跑两个探针，
-**两条都实测确认**：① `E : Y, D` 经 `A*` 调覆写函数 clang rc=**3** / minicc **88**（thunk 调整量
-按「段偏移取反」算，目标属于**中间基类**时 this 落到 Y 子对象）；② `Z : X, Y {int z;}` 偏移
-clang `0/4/8`、sizeof 12 / minicc `0/8/16`、20（基类摆放与字段起点两处 `alignTo(...,8)`）。
-① **两个结构收口**：`ClassLayout::vtableEntries` **删除**，主表 = `vtableSegments[0]`
-（`isPrimary`）——「主表与次表在 Itanium §2.5.2 里本来就是同一种东西：vtable group 里的段」；
-`VTableEntry::index` 换成 **`addressPointOffset`**（距地址点的字节偏移），CodeGen 不再乘指针宽度。
-② **一次定稿**：`computeClassLayout` + `injectVTableAndRTTI` 合并成 `finalizeClassLayout`，
-内部分四步（摆子对象 / 摆字段算 size+alignment / 排虚表组填槽与 thunk / 三条自检）；
-`[relocate]` 整段搬进第①步（信息收集与偏移落笔分开）。新增 `ClassLayout::alignment`
-与祖先偏移表 `subobjectOffsets`；`verifyVTableGroup` 断言 vptr 写入范围 / 地址点 / 槽序。
-③ **thunk 通用式**：`thunkAdjust = 目标子对象偏移 − 段偏移`，目标**沿段所代表的子对象**定位
-（本类 / 段代表类的祖先链 / 继承段的 owner 侧三支）—— 不能用全局"先到先得"表：
-菱形下 `Diamond : P, Q` 的 Q 段会解析成 P 链上的 X，凭空多一颗 -16 的 thunk（单测钉住）。
-④ **clang 对照**：`RecordLayoutBuilder::LayoutBase/LayoutFields/FinishLayout`（布局一次建完）/
-`ASTRecordLayout::getBaseClassOffset` / `ItaniumVTableBuilder::LayoutPrimary`（主表也是段）/
-`CodeGenFunction::EmitThunk`。
-测试 `ClassLayoutFinalize.*` **9 例** + 集成 mi_17（rc=**55**：对齐 + 主基类声明在第二位 +
-自有 vptr）/ mi_18（rc=**231**：中间基类 thunk，★ 覆写函数**读字段**）双对拍 clang；
-突变 **5/5** 两侧全红（`tools/verify-layout-finalize-mutations.py`；★ **对齐类突变运行 rc 抓不到**
-—— 布局自洽，只能观测**布局产物**的偏移行；m3 的突变点必须放 CodeGen 读取侧，放 Sema 会被
-`verifyVTableGroup` 当场拒收、编译失败不算行为证据）。
-ctest 530 → **539**；集成 200 → **202** 份；既有基线 **168 份日志漂移 / 33 份汇编漂移，
-rc 与运行输出 0 份变化**（对齐收紧使子对象偏移变小，已重刷）。文档 docs/learn/74 +
-BUGS.md B83（thunk 静默错位）/ B84（硬编码 8 对齐）。
-★ **边界**：虚继承 vbase 偏移 / 构造期虚表 / 协变返回双调整 / EBO / 基类尾部填充复用 /
-`sizeof`·`alignof` 语法（L1 批）/ 菱形下 RTTI 与偏移表仍"先到先得"。
-
-✅ **多继承虚表与 Itanium ABI 对齐已完成（BUGS.md B80/B81/B82，docs/learn/73）** ——
-★ 起点是用户指着 `semantic_analyzer.cpp:2557`（`computeClassLayout` 上方）问的那句
-「**布局的时候要按我说的把 vtable entry 放到 layout 里么？昨天说了不符合 Itanium 规则，有修改吗**」
-—— 核实：只登记未修，三条全是 `open`。
-① **三张脸**（都与 clang 对拍）：**B80** 覆写**次基类**虚函数不在主表占槽（Itanium §2.5.2 的
-例外只看主基类）⇒ `E : D` 经 `D*` 的虚调用在主表搜不到槽、退化成直接调用（clang 231 /
-minicc **200**）；**B81** 次表段不随继承传递 ⇒ `B* pb = &e; pb->h()` 派发到 `D::h`（clang 231 /
-minicc 200），隐式构造时 **SIGSEGV**；**B82** `struct D : A, B {}` 的 `totalSize` 被
-「无字段 ⇒ 8」捷径拍成 8（clang `sizeof`=16）⇒ 次 vptr 写到分配外。
-② **结构**：段的身份从「直接基类子对象」里拆出来 —— 新增 `VTableSegment`
-（`ownerBaseName` / `offsetInOwner` / `offset` / `offsetToTop` / `vtableSegmentOffset` /
-`entries`），段集合由 Sema 的 `classLayout.vtableSegments` 唯一给出；CodeGen 的虚表发射与
-**五处** `_vptr` 安装全部读它，不再从 `bases` 反推；`BaseSubobject` 退回纯对象布局。
-③ **判据**：主表新增槽收成 `!overriddenInPrimary` 一条；段偏移 / ott / thunk 调整量在
-`injectVTableAndRTTI` **单点**填（为什么不在 `[relocate]`：段里的覆写标记是方法循环写的，
-而 `[relocate]` 跑在它之前）；`totalSize = 8` 捷径删除。
-单测 `VTableSegments.*` **6 例** + 集成 14/15/16（rc=231/200/2，双对拍 clang；`_ZTV1E` 与
-clang **逐槽同序**）。突变 **3/3** 两侧全红（主表不占槽 ⇒ 200；段不继承 ⇒ SIGSEGV；
-尺寸捷径 ⇒ guard 被冲得 101）。ctest 524 → **530**；集成 197 → **200** 份，
-既有基线 **8 份有意漂移**（新增主表槽 / 新日志措辞 / 新段），其余逐字节不变。
-文档 docs/learn/73 + BUGS.md B80/B81/B82（open → fixed）+ ROADMAP §0.1 批 0-22 ✅ + README。
-★ **边界**：虚继承（vbase 偏移）/ 协变返回 thunk（B65 同族）/ construction vtable /
-菱形下同一基类两个子对象的段归属，均未做。
-
 ✅ **多继承 this 调整量的单一来源已完成（BUGS.md B78，docs/learn/70）** ——
 ★ 起点是用户看 `_ZTV` 布局图时提的两句：「**这里好像没有把字段算进去**」（答：`_ZTV` 内部
 偏移只由「表头 16 + 槽数×8」决定，字段在**对象坐标**里 —— 两个坐标系，这话是对的）
@@ -375,7 +387,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 种子只灌"引入作用域的名字"（别名、枚举项、成员名不进表）／基类名仍无独立 `location`／
 命名空间内写**裸名**调自由函数仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-### 历史批次索引（68 批 → 产物指针）
+### 历史批次索引（72 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -450,6 +462,8 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 68 | 布尔/字符字面量作 NTTP 常量表达式（BUGS.md B86） | learn/76 ｜ B86 ｜ tests×3 |
 | 69 | 模板实参三处「写了但没人看」（BUGS.md B87） | learn/77 ｜ B87 ｜ tests×4 |
 | 70 | 成员调用入口两条前置判据（对象归一 + 实参个数，BUGS.md B88） | learn/78 ｜ B88 ｜ tests×3 |
+| 71 | 对象类型归一改循环 + 收口 normalizeObjectType()（BUGS.md B89） | learn/79 ｜ B89 ｜ tests×3 |
+| 72 | 类型名解析收口到作用域表（显式声明语境 + canonical 语义，BUGS.md B90） | learn/80 ｜ B90 ｜ tests×3 |
 
 ### 交接状态
 

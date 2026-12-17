@@ -128,6 +128,36 @@ std::string ParseScopeTable::openScope(ScopeKind kind, const std::string& name,
     return m_stack.back().path;
 }
 
+// 按登记路径补登名字：活作用域里有同路径帧就写进去，否则落持久上下文。
+// 实例化产物（`N::D_int::`）是程序内部造的作用域，没走过解析期的 openScope，
+// 只能由 Sema 在实例化时显式补登（见 registerClassScopeNames）。
+void ParseScopeTable::declareInPath(const std::string& rawPath,
+                                    const std::string& name, unsigned bits,
+                                    const std::string& scopePath) {
+    std::string path = rawPath;
+    if (!path.empty() && (path.size() < 2 || path.compare(path.size() - 2, 2, "::") != 0))
+        path += "::";
+    auto apply = [&](std::unordered_map<std::string, NameInfo>& names) {
+        auto it = names.find(name);
+        if (it == names.end()) {
+            NameInfo info;
+            info.bits = bits;
+            info.scopePath = scopePath;
+            names.emplace(name, std::move(info));
+        } else {
+            it->second.bits |= bits;
+            if (!scopePath.empty()) it->second.scopePath = scopePath;
+        }
+    };
+    for (auto it = m_stack.rbegin(); it != m_stack.rend(); ++it) {
+        if (it->path == path) {
+            apply(it->names);
+            return;
+        }
+    }
+    apply(m_contexts[path]);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 查询
 // ─────────────────────────────────────────────────────────────────────────────
