@@ -732,6 +732,12 @@ SemanticAnalyzer::lookupVisibleType(const std::string& name) {
                                                          : m_currentClassName;
     const std::string registered = m_parseScopes.canonical(name, start);
 
+    // 类型本体查两张表：m_classTypes 只装【类】（键 = 登记全限定名，如 "N::C"），
+    // 类型别名 / 内置 shim 只在符号表里（kind == Type）。
+    // demo：`namespace N { struct C{}; using Alias = C; }`
+    //   registeredType("N::C")     → m_classTypes 命中
+    //   registeredType("N::Alias") → m_classTypes 未命中 → 符号表命中（type = N::C）
+    // 注意：原始类型（int）与指针/引用等复合类型不在这两张表里，由 resolveType 直接处理。
     auto registeredType = [&](const std::string& reg) -> TypePtr {
         auto ct = m_classTypes.find(reg);
         if (ct != m_classTypes.end()) return ct->second;
@@ -785,12 +791,21 @@ SemanticAnalyzer::lookupVisibleType(const std::string& name) {
         // 遮蔽：符号表当前作用域链里若有同名的非类型符号（局部变量/形参/函数），
         // 它遮蔽外层类型名（[basic.scope.scope]，B37 的 ShadowedByLocalVariable）。
         // 类作用域命中已在上一步返回 —— 与旧口径一致（类成员先于符号表）。
+        // 判据用【源码短名】查：局部变量/形参登记在当前作用域层，键是裸名（如 "S"），
+        // 不是全限定名；这里不看类型本体，只看有没有值名把类型名挡住。
+        // demo：`struct S { int x; }; int main() { int S = 5; S; }`
+        //   lookupVisibleType("S") 在名字表里能看到全局类 S，但这里先命中局部
+        //   Variable("S") ⇒ 返回 level=0；`S;` 走表达式路径而非类型声明。
         if (Symbol* inner = m_symbolTable.lookup(name);
             inner && inner->kind != SymbolKind::Type) {
             return hit;   // level=0：被内层值名遮蔽
         }
         // 命中登记名与"命名空间链拼出的候选"相同 ⇒ level 2（命名空间）；
         // 全局层的裸名 / 全名命中 ⇒ level 3。
+        // 这里用的键是【登记全限定名】registered（canonical 已按声明语境换算好）：
+        // demo：main 里 `N::D<int> d;` 的字段短名 C ⇒ registered="N::C" → 命中 N::C；
+        //   全局 `using Word = int;` ⇒ registered="Word" → 符号表 Type(Word)=int。
+        // 与 :788 短名遮蔽检查分工：那条查"谁遮住了名字"，这条查"名字绑定到哪个类型"。
         TypePtr t = registeredType(registered);
         if (t) {
             std::string scope = m_currentNamespace;
@@ -1161,6 +1176,16 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
         }
         // [basic.lookup.unqual]：类作用域 → 命名空间链 → 全局，统一由 lookupVisibleType 裁决。
         // A::B 与全局 B 并存时，A 的成员函数中裸 B 指向 A::B。
+        // 统一入口按【声明语境】把源码拼写换算成登记名并取类型本体。为什么不能直接
+        // m_symbolTable.lookup(type->name)：type->name 是 parser 的源码拼写（`C` /
+        // 相对 `B::C`），符号表里类的键是全限定名（`N::C` / `A::B::C`）；且模板实例
+        // 在 main 按需触发时 m_currentNamespace 为空，只有 canonical 层链外溯回到 N::
+        // （BUGS.md B90，docs/learn/80）。
+        // demo：`namespace N { struct C{}; template<class T> struct D { C c; }; }`
+        //   字段 C 的 type->name="C" ⇒ start="N::D_int" 的层链命中 registered="N::C"
+        //   ⇒ 返回带布局的 ClassType(N::C)（注册版，替换 parser 造的空布局占位节点）。
+        //   另一形态：`int main(){ int S = 5; S; }` 的 `S;` 被局部变量遮蔽 ⇒ 空 hit，
+        //   语句按表达式处理（见 :788）。
         VisibleType hit = lookupVisibleType(type->name);
         if (hit.level == 1) {
             if (hit.isSelfClass) {
@@ -1571,6 +1596,15 @@ void SemanticAnalyzer::analyze(TranslationUnit& unit) {
     registerBuiltins();
 
     std::cout << "\n  ┌──── Pass 1: 注册类、模板、全局变量与命名空间 ────\n";
+    // 按源码顺序处理顶层声明：类 / 模板 / 全局变量 / 别名 / 命名空间；函数声明
+    // 直接跳过（Pass 2 登记、Pass 3 才进函数体）。类字段与基类类型在
+    // processClassDecl 里当场 resolveType；函数体里的 resolveType 一律晚于这里，
+    // 所以到 Pass 3 时类/别名已在 m_classTypes 与 m_symbolTable 全局层就位。
+    // demo：`struct S{}; int main(){ S x; }` —— S 在此登记，Pass 3 的
+    //   visit(VarDeclStmt) 调 resolveType(S) 才能经 lookupVisibleType 命中；
+    //   局部 `int S = 5;` 不在 Pass 1，而是 Pass 3 进当前作用域（见 :3804）。
+    // ★ 模板实例化是 on-demand 的：Pass 1/3 遇到 N::D<int> 会当场 processClassDecl
+    //   补登记（B90 的 registerClassScopeNames 补齐实例作用域）。
     for (auto& decl : unit.declarations) {
         processDecl(decl);
     }
@@ -2626,6 +2660,13 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
     m_classDecls[decl->name] = decl;
     decl->classType = classType;
 
+    // ★ 类登记进【全局作用域的扁平键空间】：键是登记全限定名 decl->name
+    //   （命名空间前缀 N::C、嵌套 Outer::Inner、模板实例 N::D_int），不是裸名；
+    //   所有类都落在全局符号表同一张 map 里，靠前缀区分，不用嵌套 Scope 对象。
+    //   m_classTypes 只装类；类内别名另有 "Cls::alias" 键（见下），原始/复合类型不登记。
+    // demo：`namespace N { struct C{}; struct D{}; }` ⇒ 全局符号表有 "N::C"、
+    //   "N::D" 两个 Type 符号；裸名 "C" 不在表里，能否用裸名访问由
+    //   ParseScopeTable 换算（lookupVisibleType → canonical）。
     Symbol classSym;
     classSym.name = decl->name;
     classSym.type = classType;
@@ -3793,6 +3834,13 @@ void SemanticAnalyzer::visit(VarDeclStmt& decl) {
     //    该偏移与 CodeGen 的栈帧布局一一对应。
     m_stackOffset -= 8;
 
+    // 符号键是【裸名】decl.name，登记进【当前作用域层】（函数/块），不是全局表：
+    //   全局层同名类 S 仍在 "S" 键上，但 lookup 从当前层沿链向外先撞到这个
+    //   Variable，于是 :788 的遮蔽检查把类型名 S 判为被值名挡住。
+    // demo：`struct S{}; int main(){ int S = 5; S; }`
+    //   enterScope("main") → enterScope("block") → define("S", Variable)；
+    //   下一条 `S;` 走 lookupVisibleType("S") 命中 Variable ⇒ 按表达式解析；
+    //   离开块 exitScope 后 "S" 从作用域链消失（:3530）。
     Symbol sym;
     sym.name = decl.name;
     sym.type = type;
