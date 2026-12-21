@@ -723,6 +723,16 @@ SemanticAnalyzer::VisibleType
 SemanticAnalyzer::lookupVisibleType(const std::string& name) {
     VisibleType hit;
 
+    // 为什么不能直接查 m_classTypes（按层回答不同问题，跳过会被下面这些打穿）：
+    // | 场景 | 直接查 m_classTypes 的后果 |
+    // |---|---|
+    // | `struct B { B* p; };`、`A::B* p`、`using C = A::B; A::B::C* p` | 字段解析时本类还没登记（`:2659` 在字段循环之后）⇒ 查不到，B91/B92 退化回 unknown type name 或无限递归 |
+    // | `struct A { using X = int; X x; };` | 别名不是类，m_classTypes 根本没有它；类内别名的符号表登记也在字段解析之后，只能读 `ClassDecl::typeAliases` |
+    // | `struct A { struct B{}; B b; };` | m_classTypes 的键是 `A::B`，源码写的是 `B` ⇒ 不换算就漏；且要区分日志走 `[sema:alias]` / `[sema:nested]` |
+    // | `namespace N { using W = int; W w; }` | 命名空间级别名只在符号表（`kind==Type`），m_classTypes 只装类 |
+    // | `std::void_t` / `std::false_type` | 内置 shim 只登记在符号表、没进 seed 名字表 ⇒ 靠 ④/⑤ 兜底 |
+    // | `struct S{}; int main(){ int S=5; S; }` | 直接按登记名命中全局类 `S` ⇒ 忽略局部变量遮蔽，`S;` 被当成声明（B37 ShadowedByLocalVariable 回归） |
+
     // ── ① 名字表换算登记名（显式声明语境）──
     // 起点 = 当前正在分析的类（登记名，含模板实例）或当前命名空间 —— 这是
     // 【声明所在位置】，不是运行到哪；模板实例化在 main 里触发时
