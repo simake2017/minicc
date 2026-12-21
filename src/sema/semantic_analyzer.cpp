@@ -755,16 +755,32 @@ SemanticAnalyzer::lookupVisibleType(const std::string& name) {
             while (!cls.empty()) {
                 auto cit = m_classDecls.find(cls);
                 if (cit == m_classDecls.end()) break;
-                if (name == unqualifiedName(cls) && registered == cls
-                    && cit->second->classType) {
+                if (registered == cls && cit->second->classType) {
                     hit.type = cit->second->classType;
-                    hit.level = 1;
                     hit.scope = cls;
-                    hit.isSelfClass = true;
+                    if (name == unqualifiedName(cls)) {
+                        hit.level = 1;
+                        hit.isSelfClass = true;
+                    } else {
+                        // 限定拼写的自身类（`namespace A { struct B { A::B* p; }; }`）：
+                        // 登记名就是当前类，类型同 self；但日志口径维持旧路 —— 不打
+                        // [sema:self]（保住 B90 的 `N::InnerS` 零漂移），交给 resolveType
+                        // 的 level 3 分支按 type->name != 登记名 决定是否打 [sema:nested]。
+                        // 必须在这里认出：类类型登记（m_classTypes / 符号表）在本类字段
+                        // 解析之后，落到 ③ 会查不到（命名空间内报 unknown type name，
+                        // 嵌套类走限定名分支无限递归）。
+                        hit.level = 3;
+                    }
                     return hit;
                 }
-                const std::string qualified = cls + "::" + name;
-                auto ait = cit->second->typeAliases.find(name);
+                // 成员名取【最后一段】：裸名 `C` 与限定拼写 `A::B::C` / `B::C`
+                // 都落到成员名 `C`，登记名 = 当前类 + "::" + 成员名（与 self 判据
+                // registered == cls 同口径）。见 docs/learn/82。
+                const std::size_t sepPos = name.rfind("::");
+                const std::string member = (sepPos == std::string::npos)
+                    ? name : name.substr(sepPos + 2);
+                const std::string qualified = cls + "::" + member;
+                auto ait = cit->second->typeAliases.find(member);
                 if (ait != cit->second->typeAliases.end() && ait->second
                     && registered == qualified) {
                     hit.type = resolveType(ait->second);
@@ -1248,6 +1264,10 @@ TypePtr SemanticAnalyzer::resolveType(TypePtr type) {
             if (q.type && q.type->isClass()) {
                 TypePtr m = findMemberType(q.type, member);
                 if (m) {
+                    // 防复入：成员类的登记名就是本次要解析的名字时，resolveType 会沿
+                    // 同一限定名分支绕回这里（嵌套类自引用 `A::B` 曾无限递归爆栈）。
+                    // 它已经是本类自身的类型对象，直接交出。
+                    if (m->isClass() && m->name == type->name) return m;
                     TypePtr target = resolveType(m);
                     std::cout << std::format("  [sema:nested] {}::{} ⇒ {}\n",
                         qualifier, member, target ? target->toString() : "?");
@@ -2373,11 +2393,36 @@ void SemanticAnalyzer::processClassDecl(ClassDeclPtr decl) {
         }
     }
 
+    // 不完整类判定（[class.mem.general]：非静态数据成员不得为不完整类型）：
+    // 只有完整处理完的类才同时满足「m_classTypes 已登记 + 声明不是前置声明」。
+    // 本类自身（尚未登记）与前置声明（isForwardDecl）都判为不完整，避免 alignOf
+    // 在自指布局上无限递归（BUGS.md B92，docs/learn/82）。
+    auto isCompleteClass = [&](const TypePtr& t) {
+        if (!t || !t->isClass()) return true;
+        if (m_classTypes.find(t->name) == m_classTypes.end()) return false;
+        auto dit = m_classDecls.find(t->name);
+        if (dit != m_classDecls.end() && dit->second->isForwardDecl) return false;
+        return true;
+    };
+
     // ── 注册字段到符号表：遍历的是"合并后"的字段列表（基类字段已在继承处理时插到
     //    头部），逐一转成 FieldInfo 挂进布局表；offset/size 稍后由 computeClassLayout 算。
     for (auto& field : decl->fields) {
         // 字段先 resolveType 再计算大小，避免模板 id 或类名占位类型带来零大小布局。
+        const TypePtr declaredFieldType = field.type;
         field.type = resolveType(field.type);
+        // 值成员必须是完整类（指针/引用不受限）；诊断形如 clang：
+        // `field has incomplete type 'C' (aka 'A::B')` / `'A::B'`。
+        TypePtr valueType = field.type;
+        while (valueType && valueType->isConst()) valueType = valueType->innerType;
+        if (valueType && valueType->isClass() && !isCompleteClass(valueType)) {
+            const std::string spelled = declaredFieldType
+                ? declaredFieldType->toString() : valueType->toString();
+            const std::string resolved = valueType->toString();
+            std::string msg = std::format("field has incomplete type '{}'", spelled);
+            if (spelled != resolved) msg += std::format(" (aka '{}')", resolved);
+            error(msg, decl->location);
+        }
 
         if (field.declaredName.empty()) field.declaredName = field.bareName();
         FieldInfo fi;

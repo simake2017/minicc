@@ -5497,3 +5497,127 @@ ctest 570 → **579**；集成基线 211 → **213** 份，既有 211 份**逐�
 ★ **边界**：`using` 指令 / `inline namespace` / 命名空间别名不进表；命名空间内块
 作用域裸变量可见性（B37 旧账）；类外定义限定者链（B60 族）；函数模板限定名调用；
 枚举项/成员名进表；模板实例命名方式不变（`N::D_int`）。
+
+---
+
+## B91. 类内限定拼写 `A::B` 认不出自身类：命名空间内报 unknown type name、嵌套类无限递归爆栈（✅ 已修）
+
+- severity: high（合法程序被拒收；嵌套类形态直接 SIGSEGV） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`lookupVisibleType` ② 自身类判据 / `resolveType` 限定名分支）、
+  docs/learn/81
+
+**现象**（与 clang++-18 对拍，修前）：
+
+| 形态 | clang | 修前 minicc |
+|---|---|---|
+| `namespace A { struct B { A::B* p; }; }` | 合法 rc=0 | ❌ rc=1 `unknown type name 'A::B'` |
+| `struct A { struct B { A::B* p; }; };` | 合法 rc=0 | ❌ **rc=139**（`resolveType` 无限递归栈溢出） |
+| `struct Outer { struct Deep { struct Leaf { Outer::Deep::Leaf* self; }; }; };` | 合法 rc=0 | ❌ |
+| 裸名 `B* p;` 写在 `B` 内 | 合法 rc=0 | ✅ `[sema:self]` |
+| `struct A { struct B { A::NoSuch* p; }; };` | rc=1 `no type named 'NoSuch' in 'A'` | ✅ rc=1 同文案 |
+
+**病灶**：`lookupVisibleType` ② 的自身类判据是
+`name == unqualifiedName(cls) && registered == cls`。B90 为压掉 `N::InnerS`
+多余的 `[sema:self]` 日志加了**裸名要求** —— 限定拼写 `A::B` 虽被名字表正确换算成
+登记名 `A::B`（== 当前类），却被 ② 拒绝。而类类型登记（`m_classTypes` `:2659`、
+符号表 `define`）在**本类字段解析 `:2380` 之后**，于是：
+
+- ③ `registeredType("A::B")` 查不到（两张表都还没登记）；
+- 落到限定名分支 `:1244`：命名空间形态的 `lookupVisibleType("A")` 不是类 ⇒
+  `unknown type name 'A::B'`；嵌套类形态 `lookupVisibleType("A")` 命中外层类
+  `A` → `findMemberType(A,"B")` 找到正在解析的 `B` → `resolveType(B 占位类型)`
+  绕回同一分支 ⇒ 无限递归爆栈。
+
+**修法**：
+
+- ② 自判据放宽为 `registered == cls && cit->second->classType`（换算登记名等于
+  当前类即认自身：injected-class-name 的限定形态）。日志口径分流：
+  裸名维持 `level = 1` / `isSelfClass = true`（`[sema:self]` 逐字不变）；
+  限定拼写给 `level = 3`，复用 `resolveType` 的 level 3 返回路径 ——
+  `type->name == 登记名` 时静默（保住 B90 的 `N::InnerS` 零漂移），
+  相对限定拼写仍打既有的 `[sema:nested]`。
+- 限定名分支加防复入守卫：`if (m->isClass() && m->name == type->name) return m;`
+  （成员类登记名就是本次要解析的名字时直接交出，不再 `resolveType(m)` 绕回）。
+
+**验证**：单测 `QualifiedSelfType.*` 6 例（命名空间限定自名字段 / 嵌套类限定自名 /
+方法体局部 / 三层相对限定 / 裸名 `[sema:self]` 回归 / 未知限定成员负例）；
+集成正例 `test_basics_65`（rc=31，五项合一，双对拍 clang）+ 负例
+`test_basics_66`（rc=1，诊断 `no type named 'NoSuch' in 'A'`）；突变 2/2 两侧全红
+（`tools/verify-qualified-self-mutations.py`：self 判据退回裸名 ⇒ 正例
+`field: self : A::B*` 消失（`has` 模式）/ 限定拼写也标 `isSelfClass` ⇒
+注入 `[sema:self] A::B`（`has-not` 模式））。
+全量 ctest **587/587** 全绿；集成基线 213 → **215** 份，既有 213 份**逐字节零漂移**。
+
+★ **边界**：类模板内自引用（`template<class T> struct B { B<T>* next; };` /
+`A::B<T>* next;`）仍是既有的 rc=139 —— 实例化缓存要等类体替换完才落，字段里的
+`B<T>` 当场再次触发实例化，是**实例化时机**问题（与名字查找无关），另立一批；
+`using` 指令 / 内联命名空间 / 别名命名空间；基类名与静态成员类型的自引用走同一 ②
+但未单独建例。
+
+---
+
+## B92. 非静态数据成员缺不完整类型检查：自指值成员让 `alignOf` 无限递归崩溃（✅ 已修）
+
+- severity: high（合法/非法程序均可能触发 SIGSEGV；clang 对非法程序 clean 拒收） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`processClassDecl` 字段循环）、docs/learn/82
+
+**现象**（与 clang++-18 对拍，修前）：
+
+| 形态 | clang | 修前 minicc |
+|---|---|---|
+| `namespace A { struct B { using C = A::B; A::B::C c; }; }` | rc=1 `field has incomplete type 'A::B::C' (aka 'A::B')` | ❌ **rc=139**（`alignOf` 无限递归） |
+| `struct B { B b; };` | rc=1 `field has incomplete type 'B'` | ❌ rc=139 |
+| `struct A; struct B { A a; };` | rc=1 `field has incomplete type 'A'` | ❌ 无检查（按空布局放行） |
+| `struct A; struct B { A* p; };` | 合法 | ✅ 合法 |
+
+**病灶**：`[class.mem.general]` 要求非静态数据成员不得为不完整类型，但字段循环
+`resolveType` 之后没有完整性检查；自指类型的 `classLayout` 尚未算出，布局阶段
+`alignOf` 沿字段类型递归爆栈。
+
+**修法**：`processClassDecl` 字段循环里 `resolveType` 之后，剥掉 const 看值类型：
+若是类且 `!isCompleteClass(valueType)` 则拒收。`isCompleteClass` 判据 =
+`m_classTypes` 已登记 **且** `m_classDecls[name]` 不是 `isForwardDecl`（本类自身、
+正在定义中的外层类、前置声明都判不完整）。指针/引用不剥壳不判；static 数据成员
+不在此循环（声明期允许不完整）。诊断复刻 clang 的 aka 形：
+`field has incomplete type '<拼写>' (aka '<解析名>')`（相同则省略 aka）。
+
+**验证**：单测 `QualifiedMemberType.*` 8 例中的 4 例完整性用例（完整类放行 /
+裸名自指拒收 / 别名 aka 拒收 / 前置声明拒收 / 不完整指针放行）；集成负例
+`test_basics_68`（rc=1，`field has incomplete type 'A::B::C' (aka 'A::B')`）；
+突变 `incomplete-field-not-checked` 两侧全红（单测进程重新栈溢出、负例诊断消失）。
+
+★ **边界**：函数返回/形参的不完整值类型、数组元素不完整、static 定义期完整性、
+枚举前置声明未查；诊断位置锚类声明起点（本仓 Type 无 location）。
+
+---
+
+## B93. 类内限定拼写的别名 / 嵌套类成员落空：② 分支假设 `name` 是裸名（✅ 已修）
+
+- severity: medium（合法程序靠限定名分支兜底能过，但判据分叉、日志口径走错；
+  兜底一旦失效即拒收） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp`（`lookupVisibleType` ②）、docs/learn/82
+
+**现象**（与 clang++-18 对拍，修前均 rc=0 但日志走 `[sema:nested]` 兜底）：
+
+| 形态 | 修前日志 | 修后日志 |
+|---|---|---|
+| `namespace A { struct B { using C = A::B; A::B::C* c; }; }` | `[sema:nested] A::B::C ⇒ A::B` | **`[sema:alias] A::B::C 在类 'A::B' 作用域内 ⇒ A::B`** |
+| `struct A { using X = int; struct B { A::X* p; }; };` | `[sema:nested] A::X ⇒ int` | **`[sema:alias] A::X 在类 'A' 作用域内 ⇒ int`** |
+| `struct A { struct B {}; A::B* p; };` | 静默（level 3 查表命中） | **`[sema:nested] A::B 在类 'A' 作用域内 ⇒ A::B`** |
+
+**病灶**：② 的别名 / 嵌套类分支用完整 `name` 查表：`typeAliases.find("A::B::C")`
+键是 `C` 落空、`qualified = cls + "::" + name` 拼成 `A::B::A::B::C`。与上一批
+B91 的 self 判据同根（都假设 `name` 是裸成员名），但仍被限定名分支兜底掩盖。
+
+**修法**：② 循环里从 `name` 取末段 `member = name.rfind("::") 之后`；
+`qualified = cls + "::" + member`，别名查 `typeAliases.find(member)`、嵌套类比
+`nested->name == qualified`，守卫 `registered == qualified` 不变（与 self 判据
+`registered == cls` 同一口径）。裸名路径逐字节不变。
+
+**验证**：单测 `QualifiedMemberType.*` 前 3 例（限定自名别名 / 跨层外层别名 /
+限定嵌套类）；集成正例 `test_basics_67`（rc=3，两项合一，双对拍 clang）；
+突变 `alias-branch-uses-full-name` 两侧全红（单测红、正例 `[sema:alias]` 日志消失）。
+既有 215 份基线**逐字节零漂移**（无既有测试用限定拼写引用类内别名/嵌套类）。
+
+★ **边界**：`using` 指令 / 内联命名空间 / 别名命名空间；模板实例内限定拼写成员
+（走实例化补表，未单独建例）。

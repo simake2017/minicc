@@ -41,6 +41,76 @@
 
 ### 最近批次（完整记录）
 
+✅ **限定拼写类内成员类型 + 不完整成员拒收已完成（BUGS.md B92/B93，docs/learn/82）** ——
+★ 起点是用户追着 `semantic_analyzer.cpp:767`（别名的 `typeAliases.find(name)`）问
+「**这种 typeAlias 是不是也可以**」—— 核实 ② 的别名 / 嵌套类分支和 self 一样假设
+`name` 是裸成员名：限定拼写 `A::B::C` 时 `find` 用全名查不到裸键、`qualified`
+拼成 `A::B::A::B::C`；但合法指针形态仍靠限定名分支兜底能过（日志走
+`[sema:nested]` 而非 `[sema:alias]`）。用户接着给出原例 `A::B::C c;`（值成员）
+实测 **rc=139** —— 顺带确认 `A::B b;` 同款：这不是别名解析错，而是缺
+「非静态数据成员不得为不完整类型」检查，`alignOf` 在自指布局上无限递归
+（clang 对两形态均 rc=1 `field has incomplete type`）。
+① **修法 a（B93）**：② 循环里成员名取末段 `member = name.rfind("::") 之后`，
+`qualified = cls + "::" + member`，别名查 `typeAliases.find(member)`、嵌套类
+比 `nested->name == qualified`（守卫 `registered == qualified` 不变，与 self
+判据 `registered == cls` 同口径）；裸名路径逐字节不变。
+② **修法 b（B92）**：`processClassDecl` 字段循环 `resolveType` 之后，剥 const 看
+值类型：若是类且 `!isCompleteClass(valueType)` 则拒收；`isCompleteClass` =
+`m_classTypes` 已登记 **且** `m_classDecls[name]` 不是 `isForwardDecl`（本类自身 /
+正在定义中的外层类 / 前置声明都判不完整）；指针 / 引用不剥壳不判，static 成员
+不在此循环；诊断复刻 clang 的 aka 形 `field has incomplete type 'C' (aka 'A::B')`。
+③ **clang 对照**：`SemaDecl.cpp:19346:ActOnField` / `:19472`（`RequireCompleteSizedType`
+→ 字段不完整诊断）/ `SemaLookup.cpp:LookupQualifiedName`（限定名逐段落 DeclContext）/
+`checkTypeDeclType`（原拼写 + 反糖 aka）。
+测试 `QualifiedMemberType.*` **8 例**（限定自名别名 / 跨层外层别名 / 限定嵌套类 /
+完整类值成员放行 / 裸名自指拒收 / 别名 aka 拒收 / 前置声明拒收 / 不完整指针放行）+
+集成正例 `test_basics_67`（rc=**3**，两项合一，双对拍 clang）+ 负例 `test_basics_68`
+（rc=1，`field has incomplete type 'A::B::C' (aka 'A::B')`）。突变 **2/2** 两侧全红
+（`tools/verify-qualified-member-mutations.py`：别名分支退回完整 name ⇒ 正例
+`[sema:alias] A::B::C 在类 'A::B' 作用域内` 消失（`has` 模式）/ 不完整检查退场 ⇒
+单测进程重新栈溢出（SIGSEGV）、负例诊断消失（`has` 模式））。
+全量 ctest **597/597** 全绿；集成基线 215 → **217** 份，**既有 215 份逐字节零漂移**。
+★ **边界**：类模板内自引用（`template<class T> struct B { B<T>* next; };` /
+`A::B<T>* next;`）仍是既有 rc=139（实例化缓存时机问题，另立一批）；函数返回 /
+形参的不完整值类型、数组元素不完整、static 定义期完整性、枚举前置声明未查；
+诊断位置锚类声明起点（clang 锚字段名）。
+
+✅ **类内限定拼写的自引用认不出自身类已完成（BUGS.md B91，docs/learn/81）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:758` 问「**如果过来的 name 是
+namespace A { struct B { A::B b; } } 是不是解析会出问题，因为过来的 name 是 A::B
+实际也就是 B**」—— 实测两面全中：`namespace A { struct B { A::B* p; }; }` 报
+`unknown type name 'A::B'`（rc=1），`struct A { struct B { A::B* p; }; };` 更直接
+**rc=139**（`resolveType` 无限递归爆栈），clang 两写法都合法。
+① **病灶**：`canonical("A::B", "A::B")` 本来就能算出登记名 `A::B`（== 当前类），
+但 ② 的自身类判据 `name == unqualifiedName(cls) && registered == cls` 被 B90
+加的「裸名要求」挡住；而类类型登记（`m_classTypes` `:2659`、符号表 `define`）在
+字段解析 `:2380` **之后** ⇒ ③ `registeredType("A::B")` 查不到，落进限定名分支
+`:1244`：命名空间形态的 `lookupVisibleType("A")` 不是类 ⇒ `unknown type name`；
+嵌套类形态 `findMemberType(A,"B")` 找到正在解析的 `B` 再 `resolveType` 绕回同一
+分支 ⇒ 栈溢出。
+② **修法**：② 判据放宽为 `registered == cls && cit->second->classType`（换算登记名
+等于当前类即认自身 = injected-class-name 的限定形态）；日志口径分流 —— 裸名维持
+`level=1 / isSelfClass=true`（`[sema:self]` 逐字不变），限定拼写给 `level=3` 复用
+`resolveType` 的 level 3 返回路径（`type->name == 登记名` 时静默，保住 B90 的
+`N::InnerS` 零漂移；相对限定拼写仍打 `[sema:nested]`）；限定名分支加防复入守卫
+`if (m->isClass() && m->name == type->name) return m;`。
+③ **clang 对照**：`DeclCXX.h:1915:isInjectedClassName` /
+`SemaLookup.cpp:4642`（`Type::InjectedClassName` 作 `TagType` 参与嵌套名限定）/
+`SemaDecl.cpp:checkTypeDeclType` 同一实体判定（clang 进类体前类名已入作用域，
+`A::B` 与 `B` 命中同一声明，无「登记完没有」问题）。
+测试 `QualifiedSelfType.*` **6 例**（命名空间限定自名字段 / 嵌套类 / 方法体局部 /
+三层相对限定 / 裸名 `[sema:self]` 回归 / 未知限定成员负例）+ 集成正例
+`test_basics_65`（rc=**31**，五项合一，双对拍 clang）+ 负例 `test_basics_66`
+（rc=1，`no type named 'NoSuch' in 'A'`）。突变 **2/2** 两侧全红
+（`tools/verify-qualified-self-mutations.py`：判据退回裸名 ⇒ 正例
+`field: self : A::B*` 消失（`has` 模式）/ 限定拼写也标 `isSelfClass` ⇒ 注入
+`[sema:self] A::B`（`has-not` 模式））。
+全量 ctest **587/587** 全绿；集成基线 213 → **215** 份，**既有 213 份逐字节零漂移**。
+★ **边界**：类模板内自引用（`template<class T> struct B { B<T>* next; };` /
+`A::B<T>* next;`）仍是既有的 rc=139 —— 实例化缓存要等类体替换完才落，字段里的
+`B<T>` 当场再次触发实例化，是**实例化时机**问题，另立一批；`using` 指令 / 内联
+命名空间 / 别名命名空间不进表；基类名与静态成员类型的自引用走同一 ② 未单独建例。
+
 ✅ **类型名解析收口到作用域表已完成（BUGS.md B90，docs/learn/80）** ——
 ★ 起点是用户指着 `semantic_analyzer.cpp:1144` 与 `:2238` 问「**符号表里应该是全限定名
 比如 A::B::C，这里的 type->name 应该只是个短名**」，顺着查实 `resolveType` /
@@ -181,6 +251,45 @@ ctest 554 → **562**；集成 206 → **208** 份，**既有 206 份逐字节�
 替换产物残留形参无自检；函数模板 `f<>()` 与 `new S<>` 的表达式位置未接；
 外层部分绑定（`test<int, U>` 里 `A = U`）不固化。
 
+✅ **模板实参三处「写了但没人看」已完成（BUGS.md B87，docs/learn/77）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:5493`（默认实参填充的 `prior` 构造）与
+`template_instantiation.cpp:658`（`substituteType` 的形参分支）问的那句
+「**这两个地方如果是 templateParam 一般是什么场景，是嵌套 template 类么**」——
+答：直接替换（表里有）是绝大多数；keep-as-is（表里没有）才是"外层形参留给外层"，
+嵌套模板类只是它的一个来源。随即用户要例子，探针跑出**三处独立缺口**。
+① **空实参表**：`Type::templateArgs` 是裸 vector，`S<>` 与裸 `S` 同形 ⇒
+判据 `!templateArgs.empty()` 认不出模板 id：`S<> s;` 报「没给实参」、
+`test<int>::test2<>` 报「没有叫 test2 的类型」（诊断都不指向根因）。
+② **依赖表达式**：`TemplateArg::valueExpr` 与 `Type::arraySizeExpr` 都是 `ExprPtr`，
+替换引擎按 `TypePtr` 递归 ⇒ `grep` 起来 **0 次访问**（`Buf<M + 1>`、`int a[N]`
+求值期报「不是常量表达式」）。
+③ **跨层默认实参**：`defaultArg` 在克隆 `TemplateDecl` 时整块跳过（同样 0 次）⇒
+外层 `T := int` 后内层 `template<class A = T>` 的 A 仍悬空，**字段宽度静默变错**
+（0 字节 / 错宽，值小时看不出来）。
+★ 三处必须同批：不修①走不到③（空 `<>` 在默认实参填充之前就被拒），
+不修③则①修完立刻暴露「默认实参填了个悬空的 T」…… 三层堆在同一条观察链上。
+修法各一处：`Type::hasExplicitArgs` 承载 **Empty ≠ Absent**（parser 三处置位，
+判据换五处，含 `resolveTypeQualifier` 里程序内部造节点的两处 —— 那两处漏置会让
+`Box<int>::value` 立刻红 6 个既有单测）；`substituteType` 的 Array 支与值实参支
+接现成的 `cloneExpr`（它本来就会做 NTTP 名替换）；新增 `cloneTemplateParams`，
+搬内层模板时把 `defaultArg` 按外层替换表固化。
+④ **clang 对照**：`CheckTemplateArgumentList`（无条件按形参表补默认实参，不看
+"有没有写 `<>`"—— 写了就一定进了这个函数）/ `S<>` 在 clang 是
+`TemplateSpecializationType`（实参可为空）与裸 `S` 是两个 AST 节点 /
+`TransformTemplateParameterList` 搬形参表时一并 transform /
+`ConstantArrayType` 在 `TransformType` 里一起 Rebuild。
+测试 `EmptyTemplateArgs.*` **5 例**（含别名模板 `Alias<>`）+ `DependentExprArgs.*` **3 例** + 集成 tmpl_84
+（rc=**70**，空表 + 跨层默认值合一，★ 用 2^32 把 long/int 的宽度差别暴露成返回值）/
+tmpl_85（rc=**136**，值实参 + 数组尺寸合一），双对拍 clang。
+突变 **4/4** 两侧全红（`tools/verify-empty-template-args-mutations.py`：
+判据退场 ⇒ 诊断回落 / 跨层固化退场 ⇒ **rc=100**，编译链接全过、只有字段宽度变 /
+值实参退场 / 尺寸位退场）。
+ctest 554 → **562**；集成 206 → **208** 份，**既有 206 份逐字节零漂移**。
+★ **边界**：内外层同名形参遮蔽（[temp.local]/1）未拒收 —— 需"形参属于哪一层"的
+身份概念（本仓形参只有名字没有层级，这正是 keep-as-is 按名查表的同一个根因），另立一批；
+替换产物残留形参无自检；函数模板 `f<>()` 与 `new S<>` 的表达式位置未接；
+外层部分绑定（`test<int, U>` 里 `A = U`）不固化。
+
 ✅ **布尔/字符字面量作 NTTP 常量表达式已完成（BUGS.md B86，docs/learn/76）** ——
 ★ 起点是 `git pull` 后用户要看的 **TODO.md O 组**（远端 2026-12-07 实测登记），
 第 1+2 条正是上一批（learn/75）同一函数的邻居：上批只覆盖「**名字**开头」，
@@ -214,38 +323,6 @@ long 家族压过 int），一元负号不改形态。★ **值一样、身份�
 ★ **边界**：形态只分两级（int / long 家族，`unsigned long` 与 `long` 未区分）/ 一元 `!true`·`-'a'` 不折 /
 短路常量消除未做（O 组第 5 条）/ `K<'a' < 'b'>` 仍失败（O 组第 7 条，
 `isExprContinuation` 刻意不含 `Less/Greater`）。
-
-✅ **模板实参的类型/表达式分界已完成（BUGS.md B85，docs/learn/75）** ——
-★ 起点是用户指着 `parser.cpp:568`（「负号 + 整数字面量」那个特例）问的
-「**这个地方如果参数是 var 或者函数调用呢**」，紧接着追问「比如 Box<a>、Box<foo()>」。
-实测三档：`Box<a>` 能过（Sema 事后用常量表重解兜住）、`Box<a + 1>` / `Box<foo()>` **全灭**
-且诊断是 `use of undeclared identifier 'Box'`（指在 `Box` 上，完全不提实参）。
-① **病灶**：表达式入口只有三个特例（`(` 开头 / `!` 开头 / 字面量后跟运算符），
-**名字开头一律 `TemplateArg::ofType(parseType())` 且无试探回退**：`a` 被吃成类型名后
-停在 `+`，`expect('>')` 当场失败 ⇒ 异常冲出实参表、被上层「声明 vs 表达式」的试探捕获
-⇒ 整条 `Box<a + 1> b;` 退化成比较链 ⇒ 报 `Box` 未声明。
-② **判据**：从「第一个 token 是什么」改成「**试探结束位置**」—— 试探 `parseType()`，
-成功且停在 `,`/`>` 上才算这一位读成类型，否则 `TokenCheckpoint` 整条回滚落常量表达式。
-[temp.arg]/2 的「歧义解为 type-id」只在**两边都读得通**时生效，`a + 1` 根本不是 type-id。
-③ **零漂移的关键**：`Box<a>` 的 `a` 后面就是 `>` ⇒ 试探成功 ⇒ 仍走老路（Sema 的裸名重解
-那段**不动**）⇒ 既有 202 份基线逐字节不变。代价是记账：同一语义有两条产生路径，
-将来若按 clang 的 `isCXXTypeId` 把判定整体搬进 parser，可一次性删掉 Sema 的猜测并刷基线。
-④ **clang 对照**：`Parser::ParseTemplateArgument`（三段试探：`isCXXTypeId` → template-template
-→ **常量表达式兜底**）/ `TentativeParsingAction`（⇒ 本仓 `TokenCheckpoint`）。
-测试 `TemplateArgExpression.*` **7 例**（旧路径不动 / 新路径成值实参 / 试探日志消失 /
-负号+名字 / 调用走到常量求值 / 嵌套 / 两写法同实例）+ 集成 tmpl_80（rc=**70**，四形态合一，
-双对拍 clang）/ tmpl_81（rc=1，诊断 `non-type template argument is not a constant expression`，
-★ 该项进 CMakeLists 的 `ITEST_EXCLUDES`：clang 接受、minicc 尚未支持）。
-突变 **3/3** 两侧全红（`tools/verify-template-arg-expr-mutations.py`：后缀判据退场 ⇒ 诊断回落 /
-求值失败退化成 0 ⇒ `Box<foo()` 静默变成 `Box_0`、rc 1→0 / 回滚保留试探日志 ⇒ 幽灵行。
-★ `has` / `has-not` / `run` 三种观测模式并存 —— 前两者的突变结果是「合法程序被拒」
-或「日志多两行」，运行 rc 抓不到；★ 脚本必须**剔掉预处理器的 `[src-line]` 回显**，
-否则测试文件头注释里逐字写着的期望文案会让 `has` 永远命中）。
-ctest 539 → **546**；集成 202 → **204** 份，**既有 202 份逐字节零漂移**。文档 docs/learn/75 +
-BUGS.md B85。
-★ **边界**：constexpr 函数调用求值未做（`Box<foo()` 只到「不是常量表达式」，求值器只认
-Binary/Unary/Conditional/Comma/常量变量）/ 诊断位置 `1:1`（`Type`·`TemplateArg` 无 location
-字段）/ `Box<a > b>` 仍按类型读（要比较就加括号）。
 
 ✅ **多继承 this 调整量的单一来源已完成（BUGS.md B78，docs/learn/70）** ——
 ★ 起点是用户看 `_ZTV` 布局图时提的两句：「**这里好像没有把字段算进去**」（答：`_ZTV` 内部
@@ -387,7 +464,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 种子只灌"引入作用域的名字"（别名、枚举项、成员名不进表）／基类名仍无独立 `location`／
 命名空间内写**裸名**调自由函数仍不可见 —— 那是 B37 的旧账，与本条无关。
 
-### 历史批次索引（72 批 → 产物指针）
+### 历史批次索引（74 批 → 产物指针）
 
 | # | 批次 | 产物 |
 |---|---|---|
@@ -464,6 +541,8 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 70 | 成员调用入口两条前置判据（对象归一 + 实参个数，BUGS.md B88） | learn/78 ｜ B88 ｜ tests×3 |
 | 71 | 对象类型归一改循环 + 收口 normalizeObjectType()（BUGS.md B89） | learn/79 ｜ B89 ｜ tests×3 |
 | 72 | 类型名解析收口到作用域表（显式声明语境 + canonical 语义，BUGS.md B90） | learn/80 ｜ B90 ｜ tests×3 |
+| 73 | 类内限定拼写的自引用认不出自身类（injected-class-name 限定形态，BUGS.md B91） | learn/81 ｜ B91 ｜ tests×3 |
+| 74 | 限定拼写类内成员类型 + 不完整成员拒收（BUGS.md B92/B93） | learn/82 ｜ B92/B93 ｜ tests×3 |
 
 ### 交接状态
 

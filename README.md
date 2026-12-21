@@ -19,9 +19,9 @@
 | 指标 | 数值 |
 |---|---|
 | 核心代码（include + src） | 约 2.4 万行 C++20，全阶段中文日志 |
-| 单测 | **579** 例（googletest，断言不变量而非具体符号名） |
-| 集成测试 | **213** 份日志基线（编译日志 + 汇编全文 + 退出码 + 运行输出） |
-| 学习文档 | docs/learn/ 01..80（每篇点名标准章节 + clang 源码对照表） |
+| 单测 | **597** 例（googletest，断言不变量而非具体符号名） |
+| 集成测试 | **217** 份日志基线（编译日志 + 汇编全文 + 退出码 + 运行输出） |
+| 学习文档 | docs/learn/ 01..82（每篇点名标准章节 + clang 源码对照表） |
 | 配套标准库 | ministl：vector / list / map / set（红黑树）/ 智能指针 / function / algorithm / ranges，与 std 随机对拍 |
 | 外部依赖 | 编译期零依赖；运行期借系统 `as` 产 .o，链接与运行时（_start + bump malloc）自研，**不依赖 libc/crt** |
 
@@ -124,7 +124,7 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 - 引用**别名语义**（[dcl.ref]/1）：引用变量的槽里放的是**被绑定对象的地址**
   （读 = 间接加载 / 写 = 间接存储）；引用形参在**调用点传地址**、被调点按别名解释
   （[learn/59](docs/learn/59-ref-alias.md)）★ const / 右值引用形参按值传（边界 B58）
-- 类：构造/析构/初始化列表、虚函数 + vtable + RTTI、public 继承与多继承布局、static 数据成员、类内类型别名
+- 类：构造/析构/初始化列表、虚函数 + vtable + RTTI、public 继承与多继承布局、static 数据成员、类内类型别名；类内限定拼写自引用（`A::B` 写在 `B` 内，injected-class-name，[learn/81](docs/learn/81-qualified-self-type.md)）；不完整非静态数据成员拒收（clang 同款 `field has incomplete type` 文案，[learn/82](docs/learn/82-qualified-member-incomplete-field.md)）
 - **访问控制**（[class.access] [class.protected] [class.access.nest]）：private / protected
   成员**只能**在同类、嵌套类（C++11）与派生类（protected）内取用，类外一律
   `'v' is a private member of 'A'`（文案与 clang 逐字一致）；判据只有一处
@@ -163,8 +163,8 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 
 ```bash
 ./build.sh                          # ① 0 警告
-ctest --test-dir build-linux -j6    # ② 579/579
-./logdiff.sh diff                   # ③ 213 份基线逐字节零漂移
+ctest --test-dir build-linux -j6    # ② 597/597
+./logdiff.sh diff                   # ③ 217 份基线逐字节零漂移
 ```
 
 三件套缺一不算完成。纪律（血泪换的，见 [PITFALLS.md](docs/PITFALLS.md)）：
