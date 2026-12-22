@@ -41,6 +41,29 @@
 
 ### 最近批次（完整记录）
 
+✅ **内置 std shim 进解析期名字表 std 层已完成（BUGS.md B94，docs/learn/83）** ——
+★ 起点是用户指着 `semantic_analyzer.cpp:862` 问「**这里是内置类么？**」，随后点破
+「**std 里面的应该是 std ns 里面的，不应该是 currentNs**」—— 查实 `std::false_type` /
+`std::true_type` 只登记在符号表，AST 无声明节点 ⇒ `seedNameScopes` 灌不进名字表
+⇒ `canonical("std::false_type", start)` 空串 ⇒ 落 ④ 兜底按 `m_currentNamespace`
+逐级拼候选名：`namespace N { std::false_type x; }` 能过只是外溯到全局拼出原样，
+`namespace std { false_type x; }` 把 `std` 当成了当前命名空间层。
+① **修法**：构造函数既有的内建名字预置块（`std::declval` 先例，`:1412`）在
+`openScope(Namespace, "std")` 与 `leave()` 之间补两行 `declare("false_type"/"true_type",
+ScopeBit::Type)`；`canonical` 首段 `std` 外溯到全局层、末段在 `std::` 层查，
+③ `registeredType` 命中 `m_classTypes["std::false_type"]`；level 判定与日志行不变。
+② **④ 段保留**为遗留兜底，仅更新注释（不再承载 shim）。
+③ **观测点是名字表分类不是 rc**：三种探针形态 rc 与日志修前修后逐字节一致
+（`N` 内限定名 level 3 无日志 / `std` 内短名 level 2 打既有 `[resolve]` 行 /
+`N` 内短名仍拒收），差异在 `classifyParseQualified("std::false_type")` 由 0 变 Type。
+测试 `BuiltinStdScope.*` **5 例** + 集成正例 `test_basics_69`（rc=**31**，双对拍 clang）
++ 负例 `test_basics_70`（rc=1，`unknown type name 'false_type'`）；突变 **2/2** 单测侧红
+（`tools/verify-builtin-std-scope-mutations.py`：seed-dropped / seeded-at-global-not-std；
+集成侧两种突变下 rc 与日志都不变 —— 旁证观测点只能是名字表分类）。
+全量 ctest **602/602** 全绿；集成基线 217 → **219** 份，**既有 217 份逐字节零漂移**。
+★ **边界**：`std::void_t` / `std::integral_constant` / 完整 std 头文件不做；④ 兜底
+删除与其余消费者清点另立；用户重开 `namespace std` 的合法性检查不做。
+
 ✅ **限定拼写类内成员类型 + 不完整成员拒收已完成（BUGS.md B92/B93，docs/learn/82）** ——
 ★ 起点是用户追着 `semantic_analyzer.cpp:767`（别名的 `typeAliases.find(name)`）问
 「**这种 typeAlias 是不是也可以**」—— 核实 ② 的别名 / 嵌套类分支和 self 一样假设
@@ -543,6 +566,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 72 | 类型名解析收口到作用域表（显式声明语境 + canonical 语义，BUGS.md B90） | learn/80 ｜ B90 ｜ tests×3 |
 | 73 | 类内限定拼写的自引用认不出自身类（injected-class-name 限定形态，BUGS.md B91） | learn/81 ｜ B91 ｜ tests×3 |
 | 74 | 限定拼写类内成员类型 + 不完整成员拒收（BUGS.md B92/B93） | learn/82 ｜ B92/B93 ｜ tests×3 |
+| 75 | 内置 std shim 进解析期名字表 std 层（BUGS.md B94） | learn/83 ｜ B94 ｜ tests×3 |
 
 ### 交接状态
 

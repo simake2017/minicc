@@ -5621,3 +5621,43 @@ B91 的 self 判据同根（都假设 `name` 是裸成员名），但仍被限�
 
 ★ **边界**：`using` 指令 / 内联命名空间 / 别名命名空间；模板实例内限定拼写成员
 （走实例化补表，未单独建例）。
+
+## B94. 内置 std shim 的名字归属靠 ④ 兜底按当前命名空间拼串：不在名字表的 std 层（✅ 已修）
+
+- severity: low（集成 rc 与日志碰巧不变，但判决路径错：`std::false_type` 的归属
+  是"拼出来的"而非"查出来的"） ｜ status: **fixed** ｜ related:
+  `src/sema/semantic_analyzer.cpp` 构造函数的内建名字预置块、④ 兜底注释；
+  docs/learn/83
+
+**现象**（用户指出 `semantic_analyzer.cpp:862` 是内置类通道？紧接着点破
+「std 里面的应该是 std ns 里面的，不应该是 currentNs」）：
+
+| 形态 | 修前走法 | 修前结果 |
+|---|---|---|
+| `namespace N { std::false_type x; }` | ④ 拼 `N::std::false_type` 落空、外溯到全局拼出**原样**命中 | rc=0（碰巧） |
+| `namespace std { false_type x; }` | ④ 拼 `std::false_type`，把 `std` 当用户声明的当前命名空间 | rc=0（碰巧，日志说"在命名空间 'std' 内"） |
+| `namespace N { false_type x; }` | ④ 全落空 | rc=1 拒收（正确） |
+
+**病灶**：`registerBuiltins` 的 `injectTraitClass` 只把 `std::false_type` /
+`std::true_type` 写进符号表（键 `std::false_type`），AST 里没有对应声明 ⇒
+`seedNameScopes` 灌不进 `ParseScopeTable` ⇒ `canonical("std::false_type", start)`
+返回空串 ⇒ 必落 `lookupVisibleType` ④ 兜底按 `m_currentNamespace` 逐级拼候选名
+—— 名字归属由运行期当前命名空间"拼"出来，不是由名字表"查"出来。
+
+**修法**：沿用构造函数里「为无需源码声明的内建名字预置解析期名字种类」的既有块
+（`std::declval` 先例），在 `openScope(Namespace, "std", ...)` 与 `leave()` 之间
+补两行 `m_parseScopes.declare("false_type", ScopeBit::Type)` /
+`declare("true_type", ScopeBit::Type)`。之后 `canonical` 从任意起点层链外溯找到
+`std` 限定者、在 `std::` 层查到末段，③ `registeredType` 命中
+`m_classTypes["std::false_type"]`；level 判定与日志行保持不变。④ 段保留为
+遗留兜底，注释更新（不再说内置 shim 靠这里）。
+
+**验证**：单测 `BuiltinStdScope.*` 5 例（std 层限定名分类 / 短名仅 std 内可见 /
+`N` 内限定名日志 / std 内短名日志 / 非 std 命名空间短名拒收）；集成正例
+`test_basics_69`（rc=31，双对拍 clang）+ 负例 `test_basics_70`（rc=1，
+`unknown type name 'false_type'`）；突变 `verify-builtin-std-scope-mutations.py`
+2/2 单测侧红（seed-dropped / seeded-at-global-not-std）。既有 217 份基线
+**逐字节零漂移**（观测点是名字表分类不是 rc，与 B88 同款说明）。
+
+★ **边界**：`std::void_t` / `std::integral_constant` / 完整 std 头文件体系不做；
+④ 兜底段的删除与其余消费者清点另立；用户重开命名空间 `std` 的合法性检查不做。

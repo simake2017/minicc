@@ -856,7 +856,8 @@ SemanticAnalyzer::lookupVisibleType(const std::string& name) {
     }
 
     // ── ④ 未进表的类型：兼容兜底，沿用旧口径按源码拼写查符号表 ──
-    // （内置 std shim 等由 registerBuiltins 登记、不在 seed 产物里。）
+    // 内置 std shim 已预置进名字表（构造函数里的 std 层，见 :1412 附近），
+    // 不再走这里；本段只兜"既不在 AST 种子、也没进名字表"的遗留类型。
     std::string scope = m_currentNamespace;
     while (true) {
         const std::string qualified = scope.empty() ? name : scope + "::" + name;
@@ -1409,9 +1410,15 @@ SemanticAnalyzer::SemanticAnalyzer() {
             return std::nullopt;
         });
 
-    // 为无需源码声明的内建名字预置解析期名字种类，如 std::declval。
+    // 为无需源码声明的内建名字预置解析期名字种类：std::declval / std::false_type /
+    // std::true_type。★ std 是一层真实的命名空间作用域，不是"当前命名空间"：
+    // 把 shim 只塞进符号表（registerBuiltins）会让 canonical 查不到，只能落到
+    // ④ 兜底按 m_currentNamespace 逐级拼名 —— 那时 `namespace N { std::false_type x; }`
+    // 能过只是因为外溯到全局恰好拼出原样。进表后与源码声明的类型走同一条解析。
     m_parseScopes.openScope(ScopeKind::Namespace, "std", ScopeBit::Namespace);
     m_parseScopes.declare("declval", ScopeBit::Template);
+    m_parseScopes.declare("false_type", ScopeBit::Type);
+    m_parseScopes.declare("true_type", ScopeBit::Type);
     m_parseScopes.leave();
 }
 
