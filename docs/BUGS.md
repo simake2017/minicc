@@ -5661,3 +5661,45 @@ B91 的 self 判据同根（都假设 `name` 是裸成员名），但仍被限�
 
 ★ **边界**：`std::void_t` / `std::integral_constant` / 完整 std 头文件体系不做；
 ④ 兜底段的删除与其余消费者清点另立；用户重开命名空间 `std` 的合法性检查不做。
+
+## B95. 模板实参的裸值名在 Parser 被先当类型：分流拖到 Sema 重解（✅ 已修）
+
+- severity: low（语义结果碰巧对；判决走哪条路错，日志记 `(type) a` 再由 Sema 改判）
+  ｜ status: **fixed** ｜ related: `src/parse/parser.cpp` 的 `parseTemplateArgumentList`
+  与名字角色谓词、`tests/unit/test_template_arg_expr.cpp`；docs/learn/84
+
+**现象**（用户指着 `parser.cpp:680/691` 问「解析 type 没有判断是不是 var」）：
+
+```text
+const int a = 5; Box<a> g;
+修前：parser 试探 parseType() 把 a 建成 Class("a")，停在 '>' ⇒ (type) a
+      Sema 见该位形参是 NTTP，用 lookupConstValue 重解 ⇒ 5
+修后：Parser::isValueOnlyName("a") 命中 ⇒ 直接走常量表达式分支
+      Sema 折叠 valueExpr ⇒ 5
+```
+
+**病灶**：`parseType` 是纯语法入口，不查名字表；`parseTemplateArgumentList`
+只按「试探结束位置」判类型实参。已声明的值名（变量）只要后面是 `>`，就被当作
+类型实参走一圈，靠 Sema 的 NTTP 位重解纠正——同一个「这一位是值」语义有两条
+产生路径，且 parser 侧没有名字分类判据。
+
+**修法**：先把 Parser 三处手写 `ScopeBit` 位测试收口为薄谓词
+（`isDeclaredName` / `isTemplateName` / `isValueName`，唯一实现层委托
+`nameBits()`，行为零漂移，commit `40cfd3d`）；再加 `isValueOnlyName`
+（`nameBits == ScopeBit::Value`），在 `parseTemplateArgumentList` 的 else
+分支、type-id 试探之前短路：当前 token 是 `Identifier`、后面不是 `::`、
+不是当前模板形参、且名字是纯值名 ⇒ `goto parseConstExprArg`。
+`Value|Template` 函数模板、依赖形参 `Buf<N>`、限定名、未知名字都不短路，
+仍走 type-id 试探 + Sema 兜底重解。
+
+**验证**：单测 `TemplateArgExpression.*` 7 例（`BareNameStaysTypeArgThenResolvedBySema`
+按新契约改名 `BareValueNameBecomesValueArg`，断言 `(value)` 实参与 `⇒ 5`）；
+全量 ctest **602/602**；`./build.sh && ./logdiff.sh diff` 通过；集成 219 份中
+仅 `test_tmpl_76_nttp_const_var` 一份行为日志有意漂移（rc / 汇编 / 运行输出不变），
+`test_tmpl_76` / `test_tmpl_80` 的文件头注释更新带来的 `[pp] [src-line]` 源行日志
+同步刷新，基线已刷新；既有个别形态由 `test_tmpl_80` 覆盖。突变观测：短路条件退场 ⇒
+`BareValueNameBecomesValueArg` 红（上一轮实测）。
+
+★ **边界**：依赖模板形参的实参（`Buf<N>`）仍保持 Type 形态交替换期；Sema 侧
+`lookupConstValue` 重解保留给依赖/未知名字/别名模板路径；限定值名（`N::k`）的
+Parser 短路未做；非整型 NTTP 常量表达式求值未扩展。

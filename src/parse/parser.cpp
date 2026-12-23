@@ -63,6 +63,12 @@ bool Parser::isValueName(const std::string& name) const {
     return (nameBits(name) & ScopeBit::Value) != 0;
 }
 
+// `Value | Template` 的函数模板、与类型同名的值都不是「纯值名」，
+// 它们仍须走类型/模板名路径。
+bool Parser::isValueOnlyName(const std::string& name) const {
+    return nameBits(name) == ScopeBit::Value;
+}
+
 // [temp.names]：已登记的模板名可接实参表；未查到的裸名后接 `<` 时也允许试探。
 // 限定名不套用裸名假定；实参表试探失败则回滚为比较表达式。
 bool Parser::isTemplateNameHere(const std::string& name) const {
@@ -675,11 +681,21 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                     a.valueExpr = e;
                     args.push_back(a);
                 } else {
+                    // 名字实参若名字表明确登记为纯值名（如已声明的变量 `Buf<x>`），不必先试
+                    // type-id：type-id 试探会把它当 Class("x")，分流只能等到 Sema 才纠正。
+                    // 依赖模板形参（`Buf<N>`）、限定名、模板名（`Value|Template`）不短路，
+                    // 仍走 type-id 试探 + Sema 按形参位重解。
+                    if (check(TokenType::Identifier)
+                        && !(m_pos + 1 < m_tokens.size()
+                             && m_tokens[m_pos + 1].type == TokenType::ColonColon)
+                        && !lookupTemplateParam(current().text)
+                        && isValueOnlyName(current().text)) {
+                        goto parseConstExprArg;
+                    }
                     // [temp.arg]p2：type-id 与 expression 的歧义【解为 type-id】。
                     // 但"解为 type-id"不等于"一律当 type-id"——先整条试一遍，试探结束
                     // 在 ','/'>' 上才算这一位读成了类型；停在 `+`/`(` 上就整条回滚，
-                    // 按常量表达式重解析。`Box<a>` 停在 '>' ⇒ 仍走原路（Sema 侧对
-                    // NTTP 位的裸名用常量表重解），既有日志零漂移。
+                    // 按常量表达式重解析。`Box<a>` 由上面的纯值名判据直接走表达式。
                     // 参考 clang：Parser::ParseTemplateArgument 先 isCXXTypeId(
                     // TentativeCXXTypeIdContext::AsTemplateArgument)，不成再
                     // ParseConstantExpressionInExprEvalContext —— 表达式是兜底。

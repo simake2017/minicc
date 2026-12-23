@@ -1,21 +1,24 @@
 // =============================================================================
 // tests/unit/test_template_arg_expr.cpp —— 模板实参「名字开头」时类型/表达式的分界
 // =============================================================================
-// ① 定位：钉住 parseTemplateArgumentList 的一条判据 —— 实参以名字开头时，
-//    试探解析出的 type-id 必须【整条】吃完（停在 ','/'>' 上）才算类型实参，
-//    否则回滚按常量表达式重解析。
+// ① 定位：钉住 parseTemplateArgumentList 的两条判据 —— 实参以名字开头时，
+//    名字表明确登记为纯值名的直接按常量表达式解析；其余（未知名字、类型名、
+//    模板名、依赖形参）仍先试 type-id，必须【整条】吃完（停在 ','/'>' 上）才算
+//    类型实参，否则回滚按常量表达式重解析。
 // ② 源码锚点：clang/lib/Parse/ParseTemplate.cpp:1327 Parser::ParseTemplateArgument
 //    （isCXXTypeId(TentativeCXXTypeIdContext::AsTemplateArgument) → 不成再
 //    ParseConstantExpressionInExprEvalContext）；本实现落在
-//    src/parse/parser.cpp 的 parseTemplateArgumentList 的 else 分支。
+//    src/parse/parser.cpp 的 parseTemplateArgumentList 的 else 分支，
+//    纯值名短路用 Parser::isValueOnlyName（委托 Sema 活作用域表）。
 // ③ 动机：只按「第一个 token 是不是标识符」分流，会把 `Box<a + 1>` 的 `a` 当成
 //    类型名吃掉，随后 expect('>') 在上失败 ⇒ 异常冲出模板实参表、被上层
 //    「声明 vs 表达式」的试探捕获 ⇒ 整条声明退化成比较链，诊断变成
 //    `use of undeclared identifier 'Box'`，完全不提实参。判据放宽成「parseType
-//    成功即类型」又会把 `a + 1` 吃掉一半。只有「试探结束位置」能同时满足两边。
+//    成功即类型」又会把 `a + 1` 吃掉一半。纯值名短路让已声明变量不再进 type-id
+//    试探，其余形态仍靠「试探结束位置」兜底。
 // ④ demo（实测，clang++-18 对拍）：
 //       const int a = 5;  const int b = 2;
-//       Box<a>         ⇒ 仍走类型路径，(type) a，Sema 用常量表重解 ⇒ 5
+//       Box<a>         ⇒ (value) <constant expression>，Sema 折叠 valueExpr ⇒ 5
 //       Box<a + 1>     ⇒ (value) <constant expression> ⇒ 6
 //       Box<-a>        ⇒ (value) <constant expression> ⇒ -5
 //       Box<a ? b : a> ⇒ (value) <constant expression> ⇒ 2
@@ -71,15 +74,18 @@ bool has(const std::string& log, const std::string& needle) {
     return log.find(needle) != std::string::npos;
 }
 
-// ── 旧路径：单个裸名仍是【类型实参】，由 Sema 用常量表重解 ────────────────────
-// 这条是零漂移的钉子：判据一旦放宽成「parseType 成功即类型」，`Box<a + 1>` 会被
-// 吃掉一半；判据一旦收紧成「一律表达式」，这个用例的形态就变了。
-TEST(TemplateArgExpression, BareNameStaysTypeArgThenResolvedBySema) {
+// ── 纯值名短路：已声明变量直接按常量表达式实参解析，不再先当类型 ─────────────
+// 修前裸名一律先试 type-id ⇒ parser 记 (type) a，再由 Sema 按 NTTP 位重解；
+// 修后 parser 用名字表判为纯值名 ⇒ (value) <constant expression>，
+// Sema 折叠 valueExpr 得 5。两条路径产出同一个实例 Box<5>。
+TEST(TemplateArgExpression, BareValueNameBecomesValueArg) {
     auto r = analyze(std::string(kBox) + "const int a = 5;\nvoid f() { Box<a> g; }\n");
     EXPECT_FALSE(r.failed) << r.message;
-    EXPECT_TRUE(has(r.log, "— (type) a")) << r.log;              // parser 仍登记为类型
-    EXPECT_TRUE(has(r.log, "按编译期常量重解 ⇒ 5")) << r.log;      // Sema 那一步没被绕开
+    EXPECT_TRUE(has(r.log, "non-type argument (NTTP): constant expression 'a'")) << r.log;
+    EXPECT_TRUE(has(r.log, "— (value) <constant expression>")) << r.log;
+    EXPECT_TRUE(has(r.log, "⇒ 5")) << r.log;
     EXPECT_TRUE(has(r.log, "template arguments OK: Box<5>")) << r.log;
+    EXPECT_FALSE(has(r.log, "— (type) a")) << r.log;
 }
 
 // ── 新路径：带运算符的名字表达式必须整体交给表达式解析 ──────────────────────

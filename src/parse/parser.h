@@ -175,6 +175,8 @@ private:
     bool isDeclaredName(const std::string& name) const;   // 名字表里查得到
     bool isTemplateName(const std::string& name) const;   // Template 位
     bool isValueName(const std::string& name) const;      // Value 位
+    // 只占 Value 一位（不含模板/类型/命名空间）—— 模板实参分流的短路判据。
+    bool isValueOnlyName(const std::string& name) const;
 
     // C++20 [temp.names]：未声明名后跟 < 时，可按 UndeclaredTemplate 解析。
     // 已知值名仍按值处理，不能仅凭后续出现括号就判断为模板。

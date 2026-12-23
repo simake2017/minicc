@@ -2,19 +2,18 @@
 // 测试：常量变量作 NTTP 实参（主线 D 二批 —— Buf<k>）
 // =============================================================================
 // 预期行为：
-//   `Buf<k>` 里 Parser 没有符号表，把 k 建成了 Class("k") 类型节点；
-//   resolveType 见该位形参是 NTTP 时，查【编译期常量表】把实参改写成
-//   值实参（[sema:targ] ⤷ 按编译期常量重解 行），此后与 `Buf<5>` 完全
-//   同形（同缓存键）。全局 constexpr、函数内 constexpr 都可用；
-//   别名模板 `BufA<k>` 走同款重解。`template<auto V>` 下形态随声明类型
-//   （constexpr long ⇒ K<4:long>，docs/learn/35 撞键教训的正面应用）。
+//   `Buf<k>` 里 Parser 用活作用域表判 k 是纯值名 ⇒ 直接走常量表达式实参
+//   分支（[parse:targ] constant expression 'k'），Sema 折叠 valueExpr 得值
+//   （[fold] + 常量表达式实参求值 行），此后与 `Buf<5>` 完全同形（同缓存键）。
+//   全局 constexpr、函数内 constexpr 都可用；别名模板 `BufA<k>` 同路。
+//   `template<auto V>` 下形态随声明类型（constexpr long ⇒ K<4:long>，
+//   docs/learn/35 撞键教训的正面应用）。
 //   全部检查点通过返回 0，任一失败返回该检查点编号。
 //
 // 考察理论点：
 //   · [temp.arg.nontype]/1：id-expression 形式的常量实参。
-//   · 语义期消歧：clang 靠 Sema::isTypeName 在【解析期】区分"类型名 vs
-//     常量名"；本实现推迟到语义期用「形参 kind + 常量表」近似 ——
-//     与 docs/learn/22 的 [stmt.ambig] 近似同族（解析期没有符号表）。
+//   · 解析期名字分类：Parser::isValueOnlyName 委托 Sema 活作用域表区分
+//     "类型名 vs 值名"；依赖模板形参（`Buf<N>`）不短路，仍交 Sema 重解。
 //   · 查不到常量的裸名字（`Buf<q>`，q 未声明）维持原路径响亮报错。
 // 回归红线：test_tmpl_61..75 永远全绿。
 // =============================================================================

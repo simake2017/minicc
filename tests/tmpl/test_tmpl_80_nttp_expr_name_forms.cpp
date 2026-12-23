@@ -6,12 +6,12 @@
 //     an expression is resolved to a type-id」—— 歧义【解为】type-id，但前提是
 //     这一位**真的能读成一条完整的 type-id**。`a + 1` 读到 `a` 就断了（下一个是
 //     '+'，不是 ','/'>'），所以它不是 type-id，而是常量表达式。
-//   - 分界只有一条判据：试探解析的 type-id 是否停在 ','/'>' 上。停在别处就整条
-//     回滚，按 expression 重解析（clang 的 ParseTemplateArgument 同样先
-//     isCXXTypeId，不成再 ParseConstantExpressionInExprEvalContext）。
-//   - 单名 `Box<a>` 不在本用例里：那条走的是老路（parseType 得到类型实参，
-//     Sema 在 NTTP 位用常量表重解），由单测 BareNameStaysTypeArgThenResolvedBySema
-//     单独钉住，这里只压「带运算符」的四张脸。
+//   - 名字表先挡一道：`Box<a>` 中 a 登记为纯值名（ScopeBit::Value）⇒ Parser
+//     直接按常量表达式解析（Parser::isValueOnlyName）；其余名字仍靠「试探解析
+//     的 type-id 是否停在 ','/'>' 上」分界（clang 的 ParseTemplateArgument 同样
+//     先 isCXXTypeId，不成再 ParseConstantExpressionInExprEvalContext）。
+//   - 单名 `Box<a>` 由单测 BareValueNameBecomesValueArg 单独钉住，这里只压
+//     「带运算符」的四张脸。
 // 预期行为（minicc 与 clang++-18 -std=c++20 同值）：
 //   Box<a + 1>     ⇒ 6    （二元加）
 //   Box<a * 2>     ⇒ 10   （二元乘）

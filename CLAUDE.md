@@ -41,6 +41,31 @@
 
 ### 最近批次（完整记录）
 
+✅ **Parser 名字角色谓词收口 + 模板实参纯值名短路已完成（BUGS.md B95，docs/learn/84）** ——
+★ 起点是用户指着 `parser.cpp:680` 问「**解析 type 没有判断是不是 var**」，随后提议
+「**封装成一个检测是不是类型或者 var 的函数，多处统一调用**」。① **谓词收口**
+（commit `40cfd3d`，行为零漂移）：新增 `isDeclaredName` / `isTemplateName` /
+`isValueName` 三个薄谓词委托 `nameBits()`（Sema 活作用域表），替换
+`isTemplateNameHere`、`isTemplateNameInTemplateId`、裸名声明候选（原 `:1926`）
+三处手写 `ScopeBit` 位测试；未压成「类型还是 var」布尔（位可叠加：`Value|Template`
+是函数模板、`Type|Template` 是类模板）。② **纯值名短路**：新增
+`isValueOnlyName`（`nameBits == ScopeBit::Value`），`parseTemplateArgumentList`
+的 else 分支在 type-id 试探前判「`Identifier` + 后非 `::` + 非当前模板形参 +
+纯值名」⇒ 直接 `goto parseConstExprArg`；`Box<a>` 从「parser 记 `(type) a`、
+Sema 用常量表重解」变为「parser 记 `(value) <constant expression>`、Sema 折叠
+`valueExpr`」（`[fold]` + `常量表达式实参求值`）。③ **不短路**：依赖形参
+`Buf<N>`（`containsTemplateParam`/替换引擎认 Type 节点）、`Value|Template` 模板名、
+限定名、未知名字 —— Sema 侧 `lookupConstValue` 重解保留为兜底。
+④ **clang 对照**：`ParseTemplateArgument`（isCXXTypeId → 表达式兜底）/
+`Sema::ClassifyName` / `isTypeName`。
+测试 `TemplateArgExpression.*` 7 例（旧契约单测 `BareNameStaysTypeArgThenResolvedBySema`
+改名 `BareValueNameBecomesValueArg`，断言 `(value)` 与 `⇒ 5`）；全量 ctest **602/602**；
+`./build.sh && ./logdiff.sh diff` 通过；集成 219 份中仅 `test_tmpl_76_nttp_const_var`
+一份日志有意漂移（rc / 汇编 / 运行输出不变），已刷新基线。★ 第一次接入短路时旧单测
+立刻红 ⇒ 证明契约被钉住，用户确认按方案 A 改契约。
+★ **边界**：依赖模板形参仍走旧路；Sema 重解整体删除另立；限定值名 `N::k` 的 Parser
+短路不做；非整型 NTTP 常量表达式求值未扩展。
+
 ✅ **内置 std shim 进解析期名字表 std 层已完成（BUGS.md B94，docs/learn/83）** ——
 ★ 起点是用户指着 `semantic_analyzer.cpp:862` 问「**这里是内置类么？**」，随后点破
 「**std 里面的应该是 std ns 里面的，不应该是 currentNs**」—— 查实 `std::false_type` /
@@ -567,6 +592,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 73 | 类内限定拼写的自引用认不出自身类（injected-class-name 限定形态，BUGS.md B91） | learn/81 ｜ B91 ｜ tests×3 |
 | 74 | 限定拼写类内成员类型 + 不完整成员拒收（BUGS.md B92/B93） | learn/82 ｜ B92/B93 ｜ tests×3 |
 | 75 | 内置 std shim 进解析期名字表 std 层（BUGS.md B94） | learn/83 ｜ B94 ｜ tests×3 |
+| 76 | Parser 名字角色谓词收口 + 模板实参纯值名短路（BUGS.md B95） | learn/84 ｜ B95 ｜ tests×1 改契约 |
 
 ### 交接状态
 
