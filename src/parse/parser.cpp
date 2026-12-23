@@ -585,6 +585,28 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
     expect(TokenType::Less, "Expected '<' before template arguments");
 
     std::vector<TemplateArg> args;
+    // 常量表达式实参的统一出口：字面量带运算符、括号/! 开头、纯值名以及
+    // type-id 试探失败都交这里，替代跨分支 goto。
+    auto parseConstExprArg = [&]() {
+        size_t exprStart = m_pos;
+        // '>' 停止规则只罩住这个实参表达式本身（括号内已豁免）
+        bool savedStop = m_stopAtGreater;
+        m_stopAtGreater = true;
+        ExprPtr e = parseExpression();
+        m_stopAtGreater = savedStop;
+        std::string srcText;
+        for (size_t ti = exprStart; ti < m_pos; ti++) {
+            if (!srcText.empty()) srcText += " ";
+            srcText += m_tokens[ti].text;
+        }
+        logParse(
+            "  [parse:targ] ★ non-type argument (NTTP): constant expression '{}' "
+            "（求值推迟到语义期）\n", srcText);
+        TemplateArg a;
+        a.kind      = TemplateArgKind::Integral;
+        a.valueExpr = e;
+        args.push_back(a);
+    };
     if (!check(TokenType::Greater)) {
         do {
             // 整数字面量（含负号）建值实参：`Buf<4>` → Integral(4)；类型写法递归解析。
@@ -593,36 +615,38 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                 // `Buf<-3+10>` 含完整常量表达式，不能仅消费负整数字面量。
                 if (m_pos + 2 < m_tokens.size()
                     && isExprContinuation(m_tokens[m_pos + 2].type)) {
-                    goto parseConstExprArg;
+                    parseConstExprArg();
+                } else {
+                    //  严格说 -3 不是字面量，而是「一元减 + 字面量」构成的常量表达式
+                    // （[expr.unary.op] + [expr.const]）。本分支只识别最常见的
+                    // 「负号 + 整数字面量」，覆盖 Buf<-3>；带运算符的写法
+                    // （Buf<-3+10>）已在上面回退到完整常量表达式分支。
+                    // 对应 Itanium 编码 _Z3BufILin3EE（n 表负数，见 NameMangler）。
+                    advance();  // '-'
+                    const Token& lit = advance();
+                    //  负号只改【值】不改【形态】：`-4L` 仍是 long（[expr.unary.op]/7
+                    // 的整型提升在此不改变类型）。故形态取自字面量本身。
+                    IntLiteralValue lv = parseIntLiteral(lit.text, lit.location);
+                    lv.value = -lv.value;
+                    logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
+                        lv.value, lv.type->toString());
+                    args.push_back(TemplateArg::ofValue(lv.value, lv.type));
                 }
-                //  严格说 -3 不是字面量，而是「一元减 + 字面量」构成的常量表达式
-                // （[expr.unary.op] + [expr.const]）。本分支只识别最常见的
-                // 「负号 + 整数字面量」，覆盖 Buf<-3>；带运算符的写法
-                // （Buf<-3+10>）已在上面回退到完整常量表达式分支。
-                // 对应 Itanium 编码 _Z3BufILin3EE（n 表负数，见 NameMangler）。
-                advance();  // '-'
-                const Token& lit = advance();
-                //  负号只改【值】不改【形态】：`-4L` 仍是 long（[expr.unary.op]/7
-                // 的整型提升在此不改变类型）。故形态取自字面量本身。
-                IntLiteralValue lv = parseIntLiteral(lit.text, lit.location);
-                lv.value = -lv.value;
-                logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
-                    lv.value, lv.type->toString());
-                args.push_back(TemplateArg::ofValue(lv.value, lv.type));
             }
             else if (check(TokenType::IntLiteral)) {
                 // `Buf<2+2>` 需交完整常量表达式解析；前瞻只窥探，不消费尚未归属本分支的记号。
                 if (m_pos + 1 < m_tokens.size()
                     && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    goto parseConstExprArg;
+                    parseConstExprArg();
+                } else {
+                    const Token& tok = advance();
+                    IntLiteralValue lv = parseIntLiteral(tok.text, tok.location);
+                    logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
+                        lv.value, lv.type->toString());
+                    args.push_back(TemplateArg::ofValue(lv.value, lv.type));
                 }
-                const Token& tok = advance();
-                IntLiteralValue lv = parseIntLiteral(tok.text, tok.location);
-                logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
-                    lv.value, lv.type->toString());
-                args.push_back(TemplateArg::ofValue(lv.value, lv.type));
             }
             // [temp.arg.nontype]：true/false 是 bool 值实参，如 `enable_if<true, T>`。
             else if (check(TokenType::KwTrue) || check(TokenType::KwFalse)) {
@@ -630,14 +654,15 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                 // 是常量表达式，不是裸字面量，交完整表达式解析（[expr.const]）。
                 if (m_pos + 1 < m_tokens.size()
                     && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    goto parseConstExprArg;
+                    parseConstExprArg();
+                } else {
+                    bool b = check(TokenType::KwTrue);
+                    advance();
+                    logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
+                        b ? "true" : "false", b ? 1 : 0);
+                    args.push_back(TemplateArg::ofValue(b ? 1 : 0, Type::makeBool()));
                 }
-                bool b = check(TokenType::KwTrue);
-                advance();
-                logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
-                    b ? "true" : "false", b ? 1 : 0);
-                args.push_back(TemplateArg::ofValue(b ? 1 : 0, Type::makeBool()));
             }
             //  字符字面量作非类型实参 —— `Char<'a'>` 之于 `template<char C>`，
             // 与 `Buf<4>` 之于 `template<int N>` 是同一回事，只是形态是 char。
@@ -648,38 +673,21 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                 // `K<'A' + 1>`：同上，字符字面量后面跟运算符 ⇒ 走完整表达式解析。
                 if (m_pos + 1 < m_tokens.size()
                     && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    goto parseConstExprArg;
+                    parseConstExprArg();
+                } else {
+                    const Token& tok = advance();
+                    int64_t val = 0;
+                    for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
+                    logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
+                        escapeCharText(tok.text), val);
+                    args.push_back(TemplateArg::ofValue(val, Type::makeChar()));
                 }
-                const Token& tok = advance();
-                int64_t val = 0;
-                for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
-                logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
-                    escapeCharText(tok.text), val);
-                args.push_back(TemplateArg::ofValue(val, Type::makeChar()));
             }
             else {
                 // 常量表达式实参如 `Buf<2+2>`、`Buf<(1+2)*3>` 交表达式解析；类型实参仍走 parseType。
                 if (check(TokenType::LParen) || check(TokenType::Bang)) {
-                parseConstExprArg:
-                    size_t exprStart = m_pos;
-                    // '>' 停止规则只罩住这个实参表达式本身（括号内已豁免）
-                    bool savedStop = m_stopAtGreater;
-                    m_stopAtGreater = true;
-                    ExprPtr e = parseExpression();
-                    m_stopAtGreater = savedStop;
-                    std::string srcText;
-                    for (size_t ti = exprStart; ti < m_pos; ti++) {
-                        if (!srcText.empty()) srcText += " ";
-                        srcText += m_tokens[ti].text;
-                    }
-                    logParse(
-                        "  [parse:targ] ★ non-type argument (NTTP): constant expression '{}' "
-                        "（求值推迟到语义期）\n", srcText);
-                    TemplateArg a;
-                    a.kind      = TemplateArgKind::Integral;
-                    a.valueExpr = e;
-                    args.push_back(a);
+                    parseConstExprArg();
                 } else {
                     // 名字实参若名字表明确登记为纯值名（如已声明的变量 `Buf<x>`），不必先试
                     // type-id：type-id 试探会把它当 Class("x")，分流只能等到 Sema 才纠正。
@@ -690,32 +698,33 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
                              && m_tokens[m_pos + 1].type == TokenType::ColonColon)
                         && !lookupTemplateParam(current().text)
                         && isValueOnlyName(current().text)) {
-                        goto parseConstExprArg;
-                    }
-                    // [temp.arg]p2：type-id 与 expression 的歧义【解为 type-id】。
-                    // 但"解为 type-id"不等于"一律当 type-id"——先整条试一遍，试探结束
-                    // 在 ','/'>' 上才算这一位读成了类型；停在 `+`/`(` 上就整条回滚，
-                    // 按常量表达式重解析。`Box<a>` 由上面的纯值名判据直接走表达式。
-                    // 参考 clang：Parser::ParseTemplateArgument 先 isCXXTypeId(
-                    // TentativeCXXTypeIdContext::AsTemplateArgument)，不成再
-                    // ParseConstantExpressionInExprEvalContext —— 表达式是兜底。
-                    TypePtr typeArg;
-                    bool isTypeArg = false;
-                    {
-                        TokenCheckpoint cp(*this);
-                        try {
-                            typeArg = parseType();
-                            // 词法器不合并 '>>'（lexer.cpp 的 '>' 分支），嵌套模板
-                            // `Box<Box<int>>` 天然是两个 Greater，判据无需拆分。
-                            isTypeArg = check(TokenType::Comma)
-                                     || check(TokenType::Greater);
-                        } catch (const ParseError&) {
-                            isTypeArg = false;   // `-a` 在类型语法上不成立（预期路径）
+                        parseConstExprArg();
+                    } else {
+                        // [temp.arg]p2：type-id 与 expression 的歧义【解为 type-id】。
+                        // 但"解为 type-id"不等于"一律当 type-id"——先整条试一遍，试探结束
+                        // 在 ','/'>' 上才算这一位读成了类型；停在 `+`/`(` 上就整条回滚，
+                        // 按常量表达式重解析。`Box<a>` 由上面的纯值名判据直接走表达式。
+                        // 参考 clang：Parser::ParseTemplateArgument 先 isCXXTypeId(
+                        // TentativeCXXTypeIdContext::AsTemplateArgument)，不成再
+                        // ParseConstantExpressionInExprEvalContext —— 表达式是兜底。
+                        TypePtr typeArg;
+                        bool isTypeArg = false;
+                        {
+                            TokenCheckpoint cp(*this);
+                            try {
+                                typeArg = parseType();
+                                // 词法器不合并 '>>'（lexer.cpp 的 '>' 分支），嵌套模板
+                                // `Box<Box<int>>` 天然是两个 Greater，判据无需拆分。
+                                isTypeArg = check(TokenType::Comma)
+                                         || check(TokenType::Greater);
+                            } catch (const ParseError&) {
+                                isTypeArg = false;   // `-a` 在类型语法上不成立（预期路径）
+                            }
+                            if (isTypeArg) cp.commit();   // 未确认 ⇒ 游标与试探日志一并回卷
                         }
-                        if (isTypeArg) cp.commit();   // 未确认 ⇒ 游标与试探日志一并回卷
+                        if (!isTypeArg) parseConstExprArg();
+                        else args.push_back(TemplateArg::ofType(typeArg));
                     }
-                    if (!isTypeArg) goto parseConstExprArg;
-                    args.push_back(TemplateArg::ofType(typeArg));
                 }
             }
         } while (match(TokenType::Comma));

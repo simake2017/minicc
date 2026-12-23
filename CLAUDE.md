@@ -51,7 +51,7 @@
 是函数模板、`Type|Template` 是类模板）。② **纯值名短路**：新增
 `isValueOnlyName`（`nameBits == ScopeBit::Value`），`parseTemplateArgumentList`
 的 else 分支在 type-id 试探前判「`Identifier` + 后非 `::` + 非当前模板形参 +
-纯值名」⇒ 直接 `goto parseConstExprArg`；`Box<a>` 从「parser 记 `(type) a`、
+纯值名」⇒ 直接调用常量表达式实参解析（`parseConstExprArg` lambda）；`Box<a>` 从「parser 记 `(type) a`、
 Sema 用常量表重解」变为「parser 记 `(value) <constant expression>`、Sema 折叠
 `valueExpr`」（`[fold]` + `常量表达式实参求值`）。③ **不短路**：依赖形参
 `Buf<N>`（`containsTemplateParam`/替换引擎认 Type 节点）、`Value|Template` 模板名、

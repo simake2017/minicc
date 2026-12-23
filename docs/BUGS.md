@@ -5688,7 +5688,7 @@ const int a = 5; Box<a> g;
 `nameBits()`，行为零漂移，commit `40cfd3d`）；再加 `isValueOnlyName`
 （`nameBits == ScopeBit::Value`），在 `parseTemplateArgumentList` 的 else
 分支、type-id 试探之前短路：当前 token 是 `Identifier`、后面不是 `::`、
-不是当前模板形参、且名字是纯值名 ⇒ `goto parseConstExprArg`。
+不是当前模板形参、且名字是纯值名 ⇒ 调用 `parseConstExprArg`（lambda，替代跨分支 goto）。
 `Value|Template` 函数模板、依赖形参 `Buf<N>`、限定名、未知名字都不短路，
 仍走 type-id 试探 + Sema 兜底重解。
 

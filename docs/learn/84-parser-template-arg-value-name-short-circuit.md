@@ -69,7 +69,7 @@ if (check(TokenType::Identifier)
     && 后面不是 "::"
     && !lookupTemplateParam(current().text)
     && isValueOnlyName(current().text)) {
-    goto parseConstExprArg;   // 直接按常量表达式解析
+    parseConstExprArg();   // 直接按常量表达式解析（lambda）
 }
 ```
 
