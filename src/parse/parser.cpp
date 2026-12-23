@@ -50,21 +50,32 @@ unsigned Parser::nameBits(const std::string& name) const {
     return m_sema->classifyParseQualified(name);
 }
 
+// 角色谓词的唯一实现层：所有调用点通过它们读位，避免位掩码口径散落。
+bool Parser::isDeclaredName(const std::string& name) const {
+    return nameBits(name) != 0;
+}
+
+bool Parser::isTemplateName(const std::string& name) const {
+    return (nameBits(name) & ScopeBit::Template) != 0;
+}
+
+bool Parser::isValueName(const std::string& name) const {
+    return (nameBits(name) & ScopeBit::Value) != 0;
+}
+
 // [temp.names]：已登记的模板名可接实参表；未查到的裸名后接 `<` 时也允许试探。
 // 限定名不套用裸名假定；实参表试探失败则回滚为比较表达式。
 bool Parser::isTemplateNameHere(const std::string& name) const {
-    const unsigned bits = nameBits(name);
-    if (bits & ScopeBit::Template) return true;
-    if (bits != 0) return false;   // 声明过（变量可遮蔽模板名）⇒ 不假定
+    if (isTemplateName(name)) return true;
+    if (isDeclaredName(name)) return false;   // 声明过（变量可遮蔽模板名）⇒ 不假定
     if (name.find("::") != std::string::npos) return false;   // 限定名不假定
     return check(TokenType::Less);
 }
 
 // 语句层链闸用：实参表已解析完 ⇒ '<' 必然存在 ⇒ C++20 假定直接适用。
 bool Parser::isTemplateNameInTemplateId(const std::string& name) const {
-    const unsigned bits = nameBits(name);
-    if (bits & ScopeBit::Template) return true;
-    return bits == 0;   // 查不到 ⇒ 按 C++20 假定是模板名
+    if (isTemplateName(name)) return true;
+    return !isDeclaredName(name);   // 查不到 ⇒ 按 C++20 假定是模板名
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1923,8 +1934,7 @@ StmtPtr Parser::parseStatement() {
                     // 裸 `S;` 若不是值名，保留为无声明符的类型候选；可见性由 Sema 裁决。
                     // 未知名字也保留到 Sema，使诊断与 lookupVisibleType 使用同一作用域规则。
                     if (!isDecl && !hasTemplIdSyntax) {
-                        const unsigned bits = nameBits(type->name);
-                        if ((bits & ScopeBit::Value) == 0) {
+                        if (!isValueName(type->name)) {
                             isDecl = true;
                             bareDeclName = type->name;   // commit 后打日志
                         }

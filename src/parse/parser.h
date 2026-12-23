@@ -169,6 +169,13 @@ private:
     // 查询当前位置的名字种类，位定义见 include/name_scope.h；未找到返回 0。
     unsigned nameBits(const std::string& name) const;
 
+    // 名字角色谓词：读 nameBits 的位，调用点不再各自写位测试。
+    // 位可叠加（如函数模板 Value|Template），故谓词只回答单个位/组合，不压成
+    // 「类型还是变量」一个布尔。判据仍只有一份：Sema 活作用域表。
+    bool isDeclaredName(const std::string& name) const;   // 名字表里查得到
+    bool isTemplateName(const std::string& name) const;   // Template 位
+    bool isValueName(const std::string& name) const;      // Value 位
+
     // C++20 [temp.names]：未声明名后跟 < 时，可按 UndeclaredTemplate 解析。
     // 已知值名仍按值处理，不能仅凭后续出现括号就判断为模板。
     bool isTemplateNameHere(const std::string& name) const;
