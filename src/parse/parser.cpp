@@ -476,7 +476,7 @@ TypePtr Parser::parseType() {
             base = Type::makePointer(base);
             logParse("  [parse:type] suffix * → {}\n", base->toString());
         }
-        else if (check(TokenType::AmpAmp)) {
+        else if (check(TokenType::AmpAmp)) {//mrd
             // 右值引用: T&&
             // 注意：AmpAmp 是 &&（逻辑与 Token），在类型上下文中表示右值引用
             advance();

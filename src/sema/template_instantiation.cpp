@@ -751,7 +751,7 @@ TypePtr TemplateInstantiator::substituteType(
         // ★ 内层若已是引用，结果必须【重新构造】，不能直接把 newInner 返回：
         //   内层是右值引用时原样返回会得到 `int&&`，而 [dcl.ref]/6 要求 `int&`
         //   （"& 赢"只写在 Type::makeLValueReference 里，调用点不得自行判断）。
-        if (newInner->isReference()) {
+        if (newInner->isReference()) {// mrd** 这里实际就是引用折叠规则
             TypePtr folded = Type::makeLValueReference(newInner);
             std::cout << std::format("    [subst] ★ Reference collapsing: {}& → {} (& wins)\n",
                 newInner->toString(), folded->toString());

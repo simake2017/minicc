@@ -262,7 +262,7 @@ std::string ParseScopeTable::canonical(const std::string& spelled,
 
     // 起点层链：startPath 自身 → 逐级外溯 → 全局（""）。路径在表里带尾部 "::"。
     std::vector<std::string> layers;
-    std::string p = startPath;
+    std::string p = startPath; // mrd 这里的startPath 是全路径的
     if (!p.empty() && (p.size() < 2 || p.compare(p.size() - 2, 2, "::") != 0)) p += "::";
     while (true) {
         layers.push_back(p);
