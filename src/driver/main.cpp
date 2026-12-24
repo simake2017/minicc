@@ -813,6 +813,14 @@ int main(int argc, char* argv[]) {
                             "  (template template parameter present: instantiation is "
                             "use-site driven — see Phase 3)\n");
                     }
+                    else if (p1.kind == TemplateParamKind::NonType
+                             && p2.kind == TemplateParamKind::NonType) {
+                        // 多位都是值形参时没有"用固定类型演示"的合理形态：
+                        // 值之间的类型/取值约束由使用点驱动，这里不造假实例。
+                        std::cout << std::format(
+                            "  (multiple non-type template parameters: instantiation is "
+                            "use-site driven — see Phase 3)\n");
+                    }
                     else if (p1.kind == TemplateParamKind::NonType) {
                         // 首位为 NTTP 时按值构造演示实参，再填后续类型位置。
                         std::cout << std::format(

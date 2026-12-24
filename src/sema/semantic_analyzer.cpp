@@ -397,6 +397,115 @@ TypePtr SemanticAnalyzer::substituteInType(
     return m_instantiator.substituteType(type, tagged);
 }
 
+// 表达式形态的 NTTP 实参在实例化/展开前统一归一为常量值。
+bool SemanticAnalyzer::foldValueArgument(TemplateArg& arg) {
+    if (arg.kind != TemplateArgKind::Integral || !arg.valueExpr) return true;
+    auto folded = m_constantFolder.evaluateIntegral(arg.valueExpr);
+    if (!folded.has_value()) return false;
+    std::cout << std::format(
+        "  [sema:targ] ⤷ 常量表达式实参求值（[temp.arg.nontype]/1）：{} ⇒ {}（{}）\n",
+        arg.valueExpr ? "<expr>" : "?", folded->value, folded->type->toString());
+    arg.value     = folded->value;
+    arg.valueType = folded->type;
+    arg.valueExpr = nullptr;
+    return true;
+}
+
+// 默认实参的依赖替换 + 常量求值 + 形参类型归一。
+std::optional<TemplateArg> SemanticAnalyzer::materializeDefaultArgument(
+    const TemplateParam& p,
+    const TemplateInstantiator::TypeSubstitution& prior,
+    std::string& failureReason) {
+
+    TemplateArg filled = p.defaultArg;
+
+    if (p.kind == TemplateParamKind::Type) {
+        if (!filled.isType() || !filled.type) {
+            failureReason = std::format(
+                "default template argument for parameter '{}' must be a type", p.name);
+            return std::nullopt;
+        }
+        if (!prior.empty()) {
+            TypePtr resolved = m_instantiator.substituteType(filled.type, prior);
+            if (resolved != filled.type) filled = TemplateArg::ofType(resolved);
+        }
+        return filled;
+    }
+
+    if (p.kind == TemplateParamKind::NonType) {
+        if (!filled.isValue()) {
+            failureReason = std::format(
+                "default template argument for parameter '{}' must be a value", p.name);
+            return std::nullopt;
+        }
+        if (filled.valueExpr) {
+            TemplateArg evaluated = TemplateArg::ofValue(0, nullptr);
+            evaluated.valueExpr = prior.empty()
+                ? filled.valueExpr
+                : m_instantiator.substituteExpr(filled.valueExpr, prior, true);
+            if (!foldValueArgument(evaluated)) {
+                failureReason = std::format(
+                    "default template argument for parameter '{}' is not a constant "
+                    "expression", p.name);
+                return std::nullopt;
+            }
+            filled = evaluated;
+        }
+
+        const bool isAutoParam = p.nonType && p.nonType->isAuto();
+        if (p.nonType && !isAutoParam && !p.nonType->isInteger()) {
+            failureReason = std::format(
+                "non-type template parameter '{}' has unsupported type '{}' "
+                "(only integral types and 'auto' are supported)",
+                p.name, p.nonType->toString());
+            return std::nullopt;
+        }
+        if (!filled.valueType) {
+            failureReason = std::format(
+                "default template argument for parameter '{}' has no type information",
+                p.name);
+            return std::nullopt;
+        }
+        if (!filled.valueType->isInteger()) {
+            failureReason = std::format(
+                "default template argument for parameter '{}' has type '{}', "
+                "which is not an integral type", p.name,
+                filled.valueType->toString());
+            return std::nullopt;
+        }
+        if (!isAutoParam && p.nonType) {
+            if (!p.nonType->canRepresentValue(filled.value)) {
+                failureReason = std::format(
+                    "default template argument evaluates to {}, which cannot be "
+                    "narrowed to type '{}'", filled.value, p.nonType->toString());
+                return std::nullopt;
+            }
+            if (!filled.valueType->equals(p.nonType)) {
+                std::cout << std::format(
+                    "  [sema:targ]   ⤷ 默认实参值位整型转换（[temp.arg.nontype]/1）："
+                    "'{}'({}) ⇒ '{}'\n",
+                    filled.value, filled.valueType->toString(), p.nonType->toString());
+                filled.valueType = p.nonType;
+            }
+        }
+        return filled;
+    }
+
+    if (p.kind == TemplateParamKind::Template) {
+        if (!filled.isTemplate()) {
+            failureReason = std::format(
+                "default template argument for parameter '{}' must be a template",
+                p.name);
+            return std::nullopt;
+        }
+        return filled;
+    }
+
+    failureReason = std::format(
+        "unknown template parameter kind for default argument of '{}'", p.name);
+    return std::nullopt;
+}
+
 TypePtr SemanticAnalyzer::expandAliasTemplate(
     const std::string& name, const std::vector<TemplateArg>& args) {
 
@@ -423,15 +532,17 @@ TypePtr SemanticAnalyzer::expandAliasTemplate(
     for (size_t i = fullArgs.size(); i < decl->templateParams.size(); i++) {
         const TemplateParam& p = *decl->templateParams[i];
         if (!p.hasDefault) break;
-        TemplateArg filled = p.defaultArg;
-        if (filled.isType() && filled.type) {
-            TemplateInstantiator::TypeSubstitution prior;
-            for (size_t j = 0; j < i; j++) {
-                prior[decl->templateParams[j]->name] = fullArgs[j];
-            }
-            TypePtr resolved = m_instantiator.substituteType(filled.type, prior);
-            if (resolved != filled.type) filled = TemplateArg::ofType(resolved);
+        TemplateInstantiator::TypeSubstitution prior;
+        for (size_t j = 0; j < i; j++) {
+            prior[decl->templateParams[j]->name] = fullArgs[j];
         }
+        std::string failureReason;
+        auto filledOpt = materializeDefaultArgument(p, prior, failureReason);
+        if (!filledOpt) {
+            Sfinae::fail(std::format("[Alias Error] alias template '{}': {}",
+                                     name, failureReason));
+        }
+        TemplateArg filled = *filledOpt;
         std::cout << std::format(
             "  [alias] ⤷ default argument filled: '{}' := {}\n",
             p.name, filled.toString());
@@ -5715,18 +5826,11 @@ TypePtr SemanticAnalyzer::getOrInstantiateClass(
     // 常量表达式 NTTP 在计算缓存键前归一化，使 `Buf<2+2>` 与 `Buf<4>` 复用同一实例。
     for (auto& a : templateIdType->templateArgs) {
         if (a.kind != TemplateArgKind::Integral || !a.valueExpr) continue;
-        auto folded = m_constantFolder.evaluateIntegral(a.valueExpr); //mrd 表达式折叠
-        if (!folded.has_value()) {
+        if (!foldValueArgument(a)) {
             error(std::format(
                 "non-type template argument is not a constant "
                 "expression"), loc);
         }
-        std::cout << std::format(
-            "  [sema:targ] ⤷ 常量表达式实参求值（[temp.arg.nontype]/1）：{} ⇒ {}（{}）\n",
-            a.valueExpr ? "<expr>" : "?", folded->value, folded->type->toString());
-        a.value     = folded->value;
-        a.valueType = folded->type;
-        a.valueExpr = nullptr;
     }
 
     // 缓存键共用 NameMangler::losslessArgumentsKey，包含实参值及必要的类型形态。
@@ -5759,19 +5863,24 @@ TypePtr SemanticAnalyzer::getOrInstantiateClass(
 
             // 默认实参可依赖前面的形参，填充前先应用已绑定实参。
             // `template<class T, class U = T>` 配 T=int 时，默认 U 同为 int。
-            TemplateArg filled = p.defaultArg;
-            if (i > 0 && filled.isType() && filled.type) {
-                TemplateInstantiator::TypeSubstitution prior;
-                for (size_t j = 0; j < i; j++) {
-                    prior[primary->templateParams[j]->name] = fullArgs[j];
-                }
-                TypePtr resolved = m_instantiator.substituteType(filled.type, prior);
-                if (resolved != filled.type) {
-                    std::cout << std::format(
-                        "  [sema:targ] ⤷ default argument '{}' is dependent: {} → {}\n",
-                        p.name, filled.type->toString(), resolved->toString());
-                    filled = TemplateArg::ofType(resolved);
-                }
+            TemplateInstantiator::TypeSubstitution prior;
+            for (size_t j = 0; j < i; j++) {
+                prior[primary->templateParams[j]->name] = fullArgs[j];
+            }
+            std::string failureReason;
+            auto filledOpt = materializeDefaultArgument(p, prior, failureReason);
+            if (!filledOpt) {
+                error(std::format(
+                    "template '{}': {}", templateIdType->name, failureReason), loc);
+            }
+            TemplateArg filled = *filledOpt;
+            if (i > 0 && p.defaultArg.isType() && p.defaultArg.type
+                && filled.isType() && filled.type
+                && filled.type != p.defaultArg.type) {
+                std::cout << std::format(
+                    "  [sema:targ] ⤷ default argument '{}' is dependent: {} → {}\n",
+                    p.name, p.defaultArg.type->toString(),
+                    filled.type->toString());
             }
 
             fullArgs.push_back(filled);

@@ -11,9 +11,70 @@
 #include <cstdint>     // uint64_t —— 字面量按无符号 64 位解析（[lex.icon]/2 的表）
 #include <format>
 #include <iostream>
+#include <optional>
 #include <stdexcept>   // std::runtime_error —— 字面量超 64 位时报错
 
 namespace minicc {
+
+// 试探事务：成功才提交游标与日志，异常/放弃时连同缓冲日志一起回滚。
+// 对应 clang/Parse/Parser.h:TentativeParsingAction；本实现的语法试探都经此入口。
+class Parser::ParseProbe {
+public:
+    explicit ParseProbe(Parser& parser) : m_parser(parser) {}
+
+    // fn 返回 optional：engaged 才提交；抛 ParseError 视为试探失败回滚。
+    template <typename Fn>
+    auto tryParse(Fn&& fn) -> decltype(fn()) {
+        TokenCheckpoint checkpoint(m_parser);
+        try {
+            auto result = fn();
+            if (result.has_value()) checkpoint.commit();
+            return result;
+        } catch (const ParseError&) {
+            return std::nullopt;
+        }
+    }
+
+    // 纯前瞻：无论真假都回卷游标与日志，调用方随后重新真正解析。
+    template <typename Fn>
+    bool lookahead(Fn&& fn) {
+        TokenCheckpoint checkpoint(m_parser);
+        try {
+            return fn();
+        } catch (const ParseError&) {
+            return false;
+        }
+    }
+
+private:
+    Parser& m_parser;
+};
+
+// 名字角色判定：只读 Sema 活作用域表与当前模板形参帧，不持有第二份事实。
+// 位可叠加（如函数模板 Value|Template），故提供按位谓词而不是单一布尔。
+class Parser::NameClassifier {
+public:
+    explicit NameClassifier(const Parser& parser) : m_parser(parser) {}
+
+    bool isDeclared(const std::string& name) const {
+        return m_parser.nameBits(name) != 0;
+    }
+    bool isTemplate(const std::string& name) const {
+        return (m_parser.nameBits(name) & ScopeBit::Template) != 0;
+    }
+    bool isValue(const std::string& name) const {
+        return (m_parser.nameBits(name) & ScopeBit::Value) != 0;
+    }
+    bool isValueOnly(const std::string& name) const {
+        return m_parser.nameBits(name) == ScopeBit::Value;
+    }
+    const TemplateParam* templateParam(const std::string& name) const {
+        return m_parser.lookupTemplateParam(name);
+    }
+
+private:
+    const Parser& m_parser;
+};
 
 // 持有 Token 流与 Sema 名字查询接口；游标从首个 Token 开始。
 Parser::Parser(std::vector<Token> tokens)
@@ -52,21 +113,21 @@ unsigned Parser::nameBits(const std::string& name) const {
 
 // 角色谓词的唯一实现层：所有调用点通过它们读位，避免位掩码口径散落。
 bool Parser::isDeclaredName(const std::string& name) const {
-    return nameBits(name) != 0;
+    return NameClassifier(*this).isDeclared(name);
 }
 
 bool Parser::isTemplateName(const std::string& name) const {
-    return (nameBits(name) & ScopeBit::Template) != 0;
+    return NameClassifier(*this).isTemplate(name);
 }
 
 bool Parser::isValueName(const std::string& name) const {
-    return (nameBits(name) & ScopeBit::Value) != 0;
+    return NameClassifier(*this).isValue(name);
 }
 
 // `Value | Template` 的函数模板、与类型同名的值都不是「纯值名」，
 // 它们仍须走类型/模板名路径。
 bool Parser::isValueOnlyName(const std::string& name) const {
-    return nameBits(name) == ScopeBit::Value;
+    return NameClassifier(*this).isValueOnly(name);
 }
 
 // [temp.names]：已登记的模板名可接实参表；未查到的裸名后接 `<` 时也允许试探。
@@ -558,181 +619,248 @@ static std::string escapeCharText(const std::string& raw) {
     return out;
 }
 
-// 表达式延续判据：二元/逻辑运算符、三元 '?' 都会把「字面量」扩展成
-// 「常量表达式」。 '(' 不算 —— `4(x)` 不是合法表达式，别贪心。
-//  Less/Greater【刻意不收】：`Buf<4>` 的收尾 `>` 在词法上与小于/大于
-// 同 token，收进来会让每条裸字面量实参都误走表达式路径（基线漂移）。
-// 要比较就加括号：`Buf<(1<2)>`（'(' 开头的分支不受此限）。
-bool Parser::isExprContinuation(TokenType t) {
-    switch (t) {
-        case TokenType::Plus:       case TokenType::Minus:
-        case TokenType::Star:       case TokenType::Slash:
-        case TokenType::Percent:
-        case TokenType::EqualEqual: case TokenType::BangEqual:
-        case TokenType::LessEqual:  case TokenType::GreaterEqual:
-        case TokenType::AmpAmp:     case TokenType::PipePipe:
-        case TokenType::Question:
-            return true;
-        default:
-            return false;
+// 字面量解码：把一个字面量 Token 统一解成「值 + 类型形态 + 种类」。
+// 表达式节点与模板值实参共用这一份，避免 int/bool/char 的形态规则漂移。
+class Parser::LiteralReader {
+public:
+    enum class Kind { Int, Bool, Char };
+    struct Value {
+        Kind    kind;
+        int64_t value;
+        TypePtr type;
+    };
+
+    static std::optional<Value> tryRead(const Token& tok) {
+        switch (tok.type) {
+            case TokenType::IntLiteral: {
+                IntLiteralValue lv = parseIntLiteral(tok.text, tok.location);
+                return Value{Kind::Int, lv.value, lv.type};
+            }
+            case TokenType::KwTrue:
+            case TokenType::KwFalse:
+                return Value{Kind::Bool, tok.type == TokenType::KwTrue ? 1 : 0,
+                             Type::makeBool()};
+            case TokenType::CharLiteral:
+                return Value{Kind::Char, decodeChar(tok.text), Type::makeChar()};
+            default:
+                return std::nullopt;
+        }
     }
+
+    static int64_t decodeChar(const std::string& text) {
+        int64_t val = 0;
+        for (char ch : text) val = (val << 8) | static_cast<unsigned char>(ch);
+        return val;
+    }
+};
+
+// 类型与数组后缀：类型核由 parseType 解析，数组是声明符后缀。
+// 纯类型位置走 parseTypeId（类型核 + 抽象数组后缀）；命名声明在名字后接同一后缀。
+// 对照 clang：Parser::ParseTypeName 与 Parser::ParseDeclarator 共用声明符后缀规则。
+class Parser::TypeIdParser {
+public:
+    explicit TypeIdParser(Parser& parser) : m_parser(parser) {}
+
+    TypePtr parseTypeId() { return parseArraySuffix(m_parser.parseType()); }
+
+    TypePtr parseArraySuffix(TypePtr baseType) {
+        while (m_parser.check(TokenType::LBracket)) {
+            m_parser.advance();
+            ExprPtr sizeExpr = m_parser.parseExpression();
+            m_parser.expect(TokenType::RBracket, "Expected ']' after array size");
+            baseType = Type::makeArray(baseType, sizeExpr);
+        }
+        return baseType;
+    }
+
+private:
+    Parser& m_parser;
+};
+
+// 模板实参与模板默认实参的唯一决策入口。
+// 已知形参位按 param.kind 直接解析；未知实参位用 NameClassifier + 试探 type-id，
+// 失败再交给表达式解析 —— 判定与解析共用同一个解析器，不另写 Token 白名单。
+// 参考 clang：Parser::ParseTemplateArgument（先 isCXXTypeId 再表达式兜底）。
+class Parser::TemplateArgumentParser {
+public:
+    explicit TemplateArgumentParser(Parser& parser) : m_parser(parser) {}
+
+    std::vector<TemplateArg> parseList();
+    TemplateArg parseArgument();
+    TemplateArg parseDefault(TemplateParamKind kind);
+
+private:
+    // emitTargLog 区分实参表与默认实参：默认实参旧路径没有 [parse:targ] 日志。
+    TemplateArg parseValueArgument(bool emitTargLog);
+    std::string sourceText(size_t begin, size_t end) const;
+
+    Parser& m_parser;
+};
+
+std::string Parser::TemplateArgumentParser::sourceText(size_t begin, size_t end) const {
+    std::string text;
+    for (size_t i = begin; i < end; i++) {
+        if (!text.empty()) text += " ";
+        text += m_parser.m_tokens[i].text;
+    }
+    return text;
 }
 
-// [temp.arg]：统一解析模板实参表，区分类型、值及待求值表达式。
-// `Box<int>` 含类型实参；`Buf<4>` 含值实参；嵌套模板复用同一入口。
-// 参考：clang/lib/Parse/ParseTemplate.cpp:Parser::ParseTemplateArgumentList。
-std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
-    expect(TokenType::Less, "Expected '<' before template arguments");
+// 值实参统一出口：总是让 ExpressionParser 解析完整表达式，再按结果形态归档。
+// 单个字面量（或一元负号 + 整数字面量）保留 ofValue 与原有日志/形态；
+// 其余表达式记 valueExpr，求值留给 Sema。字面量判定看【消费后的 AST 与 token 跨度】，
+// 不再用首 Token 白名单或 isExprContinuation 前瞻。
+TemplateArg Parser::TemplateArgumentParser::parseValueArgument(bool emitTargLog) {
+    Parser& p = m_parser;
+    const size_t start = p.m_pos;
+    const bool savedStop = p.m_stopAtGreater;
+    p.m_stopAtGreater = true;
 
-    std::vector<TemplateArg> args;
-    // 常量表达式实参的统一出口：字面量带运算符、括号/! 开头、纯值名以及
-    // type-id 试探失败都交这里，替代跨分支 goto。
-    auto parseConstExprArg = [&]() {
-        size_t exprStart = m_pos;
-        // '>' 停止规则只罩住这个实参表达式本身（括号内已豁免）
-        bool savedStop = m_stopAtGreater;
-        m_stopAtGreater = true;
-        ExprPtr e = parseExpression();
-        m_stopAtGreater = savedStop;
-        std::string srcText;
-        for (size_t ti = exprStart; ti < m_pos; ti++) {
-            if (!srcText.empty()) srcText += " ";
-            srcText += m_tokens[ti].text;
-        }
-        logParse(
-            "  [parse:targ] ★ non-type argument (NTTP): constant expression '{}' "
-            "（求值推迟到语义期）\n", srcText);
-        TemplateArg a;
-        a.kind      = TemplateArgKind::Integral;
-        a.valueExpr = e;
-        args.push_back(a);
+    // 表达式内的日志先暂存：裸字符字面量走旧专用分支时没有 [parse:literal] 行。
+    p.m_logBuffers.emplace_back();
+    ExprPtr e;
+    try {
+        e = p.parseExpression();
+    } catch (...) {
+        p.m_logBuffers.pop_back();
+        p.m_stopAtGreater = savedStop;
+        throw;
+    }
+    p.m_stopAtGreater = savedStop;
+    std::string exprLogs = std::move(p.m_logBuffers.back());
+    p.m_logBuffers.pop_back();
+    const size_t end = p.m_pos;
+
+    auto flushExprLogs = [&]() {
+        if (p.m_logBuffers.empty()) std::cout << exprLogs;
+        else p.m_logBuffers.back() += exprLogs;
     };
-    if (!check(TokenType::Greater)) {
-        do {
-            // 整数字面量（含负号）建值实参：`Buf<4>` → Integral(4)；类型写法递归解析。
-            if (check(TokenType::Minus) && m_pos + 1 < m_tokens.size()
-                && m_tokens[m_pos + 1].is(TokenType::IntLiteral)) {
-                // `Buf<-3+10>` 含完整常量表达式，不能仅消费负整数字面量。
-                if (m_pos + 2 < m_tokens.size()
-                    && isExprContinuation(m_tokens[m_pos + 2].type)) {
-                    parseConstExprArg();
-                } else {
-                    //  严格说 -3 不是字面量，而是「一元减 + 字面量」构成的常量表达式
-                    // （[expr.unary.op] + [expr.const]）。本分支只识别最常见的
-                    // 「负号 + 整数字面量」，覆盖 Buf<-3>；带运算符的写法
-                    // （Buf<-3+10>）已在上面回退到完整常量表达式分支。
-                    // 对应 Itanium 编码 _Z3BufILin3EE（n 表负数，见 NameMangler）。
-                    advance();  // '-'
-                    const Token& lit = advance();
-                    //  负号只改【值】不改【形态】：`-4L` 仍是 long（[expr.unary.op]/7
-                    // 的整型提升在此不改变类型）。故形态取自字面量本身。
-                    IntLiteralValue lv = parseIntLiteral(lit.text, lit.location);
-                    lv.value = -lv.value;
-                    logParse(
-                        "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
-                        lv.value, lv.type->toString());
-                    args.push_back(TemplateArg::ofValue(lv.value, lv.type));
-                }
+
+    if (end == start + 1) {
+        const Token& tok = p.m_tokens[start];
+        if (tok.is(TokenType::IntLiteral) && e->kind == NodeKind::IntLiteral) {
+            auto& lit = static_cast<IntLiteralExpr&>(*e);
+            TypePtr ty = lit.literalType ? lit.literalType : Type::makeInt();
+            if (emitTargLog) {
+                p.logParse(
+                    "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
+                    lit.value, ty->toString());
             }
-            else if (check(TokenType::IntLiteral)) {
-                // `Buf<2+2>` 需交完整常量表达式解析；前瞻只窥探，不消费尚未归属本分支的记号。
-                if (m_pos + 1 < m_tokens.size()
-                    && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    parseConstExprArg();
-                } else {
-                    const Token& tok = advance();
-                    IntLiteralValue lv = parseIntLiteral(tok.text, tok.location);
-                    logParse(
-                        "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
-                        lv.value, lv.type->toString());
-                    args.push_back(TemplateArg::ofValue(lv.value, lv.type));
-                }
+            return TemplateArg::ofValue(lit.value, ty);
+        }
+        if ((tok.is(TokenType::KwTrue) || tok.is(TokenType::KwFalse))
+            && e->kind == NodeKind::BoolLiteral) {
+            auto& lit = static_cast<BoolLiteralExpr&>(*e);
+            if (emitTargLog) {
+                p.logParse(
+                    "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
+                    lit.value ? "true" : "false", lit.value ? 1 : 0);
             }
-            // [temp.arg.nontype]：true/false 是 bool 值实参，如 `enable_if<true, T>`。
-            else if (check(TokenType::KwTrue) || check(TokenType::KwFalse)) {
-                // `K<true + 1>`：与整数字面量两支同款前瞻 —— 后面跟运算符说明这一位
-                // 是常量表达式，不是裸字面量，交完整表达式解析（[expr.const]）。
-                if (m_pos + 1 < m_tokens.size()
-                    && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    parseConstExprArg();
-                } else {
-                    bool b = check(TokenType::KwTrue);
-                    advance();
-                    logParse(
-                        "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
-                        b ? "true" : "false", b ? 1 : 0);
-                    args.push_back(TemplateArg::ofValue(b ? 1 : 0, Type::makeBool()));
-                }
+            return TemplateArg::ofValue(lit.value ? 1 : 0, Type::makeBool());
+        }
+        if (tok.is(TokenType::CharLiteral) && e->kind == NodeKind::CharLiteral) {
+            auto& lit = static_cast<CharLiteralExpr&>(*e);
+            if (emitTargLog) {
+                p.logParse(
+                    "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
+                    escapeCharText(tok.text), lit.value);
             }
-            //  字符字面量作非类型实参 —— `Char<'a'>` 之于 `template<char C>`，
-            // 与 `Buf<4>` 之于 `template<int N>` 是同一回事，只是形态是 char。
-            // 对应 Itanium 编码 _Z4CharILc97EE（c = char，97 = 'a'）。
-            // 对照 clang：ParseTemplateArgument 里 tok::char_constant 走
-            // clang/lib/Sema/SemaExpr.cpp:Sema::ActOnCharacterConstant（值留到 Sema 才求值）。
-            else if (check(TokenType::CharLiteral)) {
-                // `K<'A' + 1>`：同上，字符字面量后面跟运算符 ⇒ 走完整表达式解析。
-                if (m_pos + 1 < m_tokens.size()
-                    && isExprContinuation(m_tokens[m_pos + 1].type)) {
-                    parseConstExprArg();
-                } else {
-                    const Token& tok = advance();
-                    int64_t val = 0;
-                    for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
-                    logParse(
-                        "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
-                        escapeCharText(tok.text), val);
-                    args.push_back(TemplateArg::ofValue(val, Type::makeChar()));
-                }
+            return TemplateArg::ofValue(lit.value, Type::makeChar());
+        }
+    }
+    else if (end == start + 2 && p.m_tokens[start].is(TokenType::Minus)
+             && p.m_tokens[start + 1].is(TokenType::IntLiteral)
+             && e->kind == NodeKind::Unary) {
+        auto& u = static_cast<UnaryExpr&>(*e);
+        if (u.op == UnaryOp::Neg && u.operand
+            && u.operand->kind == NodeKind::IntLiteral) {
+            auto& lit = static_cast<IntLiteralExpr&>(*u.operand);
+            TypePtr ty = lit.literalType ? lit.literalType : Type::makeInt();
+            int64_t value = -lit.value;
+            if (emitTargLog) {
+                p.logParse(
+                    "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
+                    value, ty->toString());
             }
-            else {
-                // 常量表达式实参如 `Buf<2+2>`、`Buf<(1+2)*3>` 交表达式解析；类型实参仍走 parseType。
-                if (check(TokenType::LParen) || check(TokenType::Bang)) {
-                    parseConstExprArg();
-                } else {
-                    // 名字实参若名字表明确登记为纯值名（如已声明的变量 `Buf<x>`），不必先试
-                    // type-id：type-id 试探会把它当 Class("x")，分流只能等到 Sema 才纠正。
-                    // 依赖模板形参（`Buf<N>`）、限定名、模板名（`Value|Template`）不短路，
-                    // 仍走 type-id 试探 + Sema 按形参位重解。
-                    if (check(TokenType::Identifier)
-                        && !(m_pos + 1 < m_tokens.size()
-                             && m_tokens[m_pos + 1].type == TokenType::ColonColon)
-                        && !lookupTemplateParam(current().text)
-                        && isValueOnlyName(current().text)) {
-                        parseConstExprArg();
-                    } else {
-                        // [temp.arg]p2：type-id 与 expression 的歧义【解为 type-id】。
-                        // 但"解为 type-id"不等于"一律当 type-id"——先整条试一遍，试探结束
-                        // 在 ','/'>' 上才算这一位读成了类型；停在 `+`/`(` 上就整条回滚，
-                        // 按常量表达式重解析。`Box<a>` 由上面的纯值名判据直接走表达式。
-                        // 参考 clang：Parser::ParseTemplateArgument 先 isCXXTypeId(
-                        // TentativeCXXTypeIdContext::AsTemplateArgument)，不成再
-                        // ParseConstantExpressionInExprEvalContext —— 表达式是兜底。
-                        TypePtr typeArg;
-                        bool isTypeArg = false;
-                        {
-                            TokenCheckpoint cp(*this);
-                            try {
-                                typeArg = parseType();
-                                // 词法器不合并 '>>'（lexer.cpp 的 '>' 分支），嵌套模板
-                                // `Box<Box<int>>` 天然是两个 Greater，判据无需拆分。
-                                isTypeArg = check(TokenType::Comma)
-                                         || check(TokenType::Greater);
-                            } catch (const ParseError&) {
-                                isTypeArg = false;   // `-a` 在类型语法上不成立（预期路径）
-                            }
-                            if (isTypeArg) cp.commit();   // 未确认 ⇒ 游标与试探日志一并回卷
-                        }
-                        if (!isTypeArg) parseConstExprArg();
-                        else args.push_back(TemplateArg::ofType(typeArg));
-                    }
-                }
-            }
-        } while (match(TokenType::Comma));
+            return TemplateArg::ofValue(value, ty);
+        }
     }
 
-    expect(TokenType::Greater, "Expected '>' after template arguments");
+    flushExprLogs();
+    if (emitTargLog) {
+        p.logParse(
+            "  [parse:targ] ★ non-type argument (NTTP): constant expression '{}' "
+            "（求值推迟到语义期）\n", sourceText(start, end));
+    }
+    TemplateArg arg;
+    arg.kind      = TemplateArgKind::Integral;
+    arg.valueExpr = e;
+    return arg;
+}
 
-    logParse("  [parse:targ] ★ template argument list: <{} argument(s)> — ",
+TemplateArg Parser::TemplateArgumentParser::parseArgument() {
+    Parser& p = m_parser;
+    // 名字表明确登记为纯值名（如已声明变量 Box<x>）直接按表达式解析，避免被
+    // type-id 试探吃掉。依赖模板形参、限定名、模板名仍走下面的统一试探。
+    if (p.check(TokenType::Identifier)) {
+        const bool qualified = p.m_pos + 1 < p.m_tokens.size()
+            && p.m_tokens[p.m_pos + 1].is(TokenType::ColonColon);
+        NameClassifier roles(p);
+        if (!qualified && !roles.templateParam(p.current().text)
+            && roles.isValueOnly(p.current().text)) {
+            return parseValueArgument(true);
+        }
+    }
+
+    ParseProbe probe(p);
+    auto typeArg = probe.tryParse([&]() -> std::optional<TypePtr> {
+        TypeIdParser types(p);
+        TypePtr parsed = types.parseTypeId();
+        // [temp.arg]p2：type-id 必须整条吃完（停在 ','/'>'）才算类型实参。
+        if (p.check(TokenType::Comma) || p.check(TokenType::Greater)) return parsed;
+        return std::nullopt;
+    });
+    if (typeArg.has_value()) return TemplateArg::ofType(*typeArg);
+    return parseValueArgument(true);
+}
+
+TemplateArg Parser::TemplateArgumentParser::parseDefault(TemplateParamKind kind) {
+    Parser& p = m_parser;
+    if (kind == TemplateParamKind::Type) {
+        TypeIdParser types(p);
+        return TemplateArg::ofType(types.parseTypeId());
+    }
+    if (kind == TemplateParamKind::NonType) {
+        return parseValueArgument(false);
+    }
+    if (kind == TemplateParamKind::Template) {
+        if (!p.check(TokenType::Identifier)) {
+            p.error("Expected template name as default template argument");
+        }
+        std::string name = p.advance().text;
+        while (p.match(TokenType::ColonColon)) {
+            name += "::" + p.expect(TokenType::Identifier,
+                "Expected template name after '::' in default template argument").text;
+        }
+        return TemplateArg::ofTemplate(name);
+    }
+    p.error("unknown template parameter kind in default argument");
+}
+
+std::vector<TemplateArg> Parser::TemplateArgumentParser::parseList() {
+    Parser& p = m_parser;
+    p.expect(TokenType::Less, "Expected '<' before template arguments");
+
+    std::vector<TemplateArg> args;
+    if (!p.check(TokenType::Greater)) {
+        do {
+            args.push_back(parseArgument());
+        } while (p.match(TokenType::Comma));
+    }
+
+    p.expect(TokenType::Greater, "Expected '>' after template arguments");
+
+    p.logParse("  [parse:targ] ★ template argument list: <{} argument(s)> — ",
         args.size());
     // 整行拼接后输出，使试探缓冲能整体保留或丢弃一条日志。
     std::string targLine;
@@ -740,8 +868,15 @@ std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
         if (i > 0) targLine += ", ";
         targLine += (args[i].isValue() ? "(value) " : "(type) ") + args[i].toString();
     }
-    logParse("{}\n", targLine);
+    p.logParse("{}\n", targLine);
     return args;
+}
+
+// [temp.arg]：统一解析模板实参表，区分类型、值及待求值表达式。
+// `Box<int>` 含类型实参；`Buf<4>` 含值实参；嵌套模板复用同一入口。
+// 参考：clang/lib/Parse/ParseTemplate.cpp:Parser::ParseTemplateArgumentList。
+std::vector<TemplateArg> Parser::parseTemplateArgumentList() {
+    return TemplateArgumentParser(*this).parseList();
 }
 
 // translation-unit := declaration*；读到 Eof 为止。
@@ -793,32 +928,27 @@ DeclPtr Parser::parseDeclaration() {
         isVirtual = true;
     }
 
-    // 函数与全局变量共享类型前缀，用 TokenCheckpoint 试探并保证失败时恢复游标。
+    // 函数与全局变量共享类型前缀，用统一试探事务区分。
     // 参考：clang 的 TentativeParsingAction。
-    bool isFunc = false;
-    {
-        TokenCheckpoint cp(*this);
-        try {
-            if (isVirtual) {
-                advance();
-            }
-            parseType(); // 试探性解析：仅用于前进 token 流以观察后续符号，返回值不保留
-            if (check(TokenType::Identifier)) {
-                advance();
-                if (check(TokenType::LParen)) {
-                    isFunc = true;
-                }
-            }
-        } catch (const ParseError&) {
-            isFunc = false;
-        }
-    }   // 纯前瞻不 commit；退出时恢复游标并丢弃试探日志。
-
-    if (isFunc) {
+    if (looksLikeFunctionDeclarator(isVirtual)) {
         return parseFunctionDecl(isVirtual);
     } else {
         return parseGlobalVarDecl();
     }
+}
+
+// 「类型 + 名字 + '('」前瞻：全局函数/变量与类内方法/字段共用同一判据。
+bool Parser::looksLikeFunctionDeclarator(bool consumeLeadingVirtual) {
+    ParseProbe probe(*this);
+    return probe.lookahead([&]() {
+        if (consumeLeadingVirtual && check(TokenType::KwVirtual)) advance();
+        (void)parseType();
+        if (check(TokenType::Identifier)) {
+            advance();
+            if (check(TokenType::LParen)) return true;
+        }
+        return false;
+    });
 }
 
 // ─── 全局变量声明 ─────────────────────────────────────────────────────────────
@@ -847,7 +977,7 @@ GlobalVarDeclPtr Parser::parseGlobalVarDecl() {
     if (decl->name.find("::") == std::string::npos) {
         declareName(decl->name, ScopeBit::Value);
     }
-    decl->declaredType = parseArrayDeclaratorSuffix(decl->declaredType);
+    decl->declaredType = TypeIdParser(*this).parseArraySuffix(decl->declaredType);
     // 读取并清除 parseType 留下的 constexpr 前缀，避免影响下一条声明。
     decl->isConstexpr = m_pendingConstexpr;
     m_pendingConstexpr = false;
@@ -1014,12 +1144,14 @@ TypeAliasDeclPtr Parser::parseTypeAliasDecl() {
         const Token& aliasTok = expect(TokenType::Identifier, "Expected alias name in using declaration");
         decl->aliasName = aliasTok.text;
         expect(TokenType::Assign, "Expected '=' in using declaration");
-        decl->underlyingType = parseType();
+        decl->underlyingType = TypeIdParser(*this).parseTypeId();
         expect(TokenType::Semicolon, "Expected ';' after using declaration");
     } else if (match(TokenType::KwTypedef)) {
         decl->underlyingType = parseType();
         const Token& aliasTok = expect(TokenType::Identifier, "Expected alias name in typedef declaration");
         decl->aliasName = aliasTok.text;
+        decl->underlyingType =
+            TypeIdParser(*this).parseArraySuffix(decl->underlyingType);
         expect(TokenType::Semicolon, "Expected ';' after typedef declaration");
     }
     //  类型别名进当前作用域（类型位）—— 别名是类型名。
@@ -1149,35 +1281,10 @@ void Parser::parseTemplateParameterList(TemplateDecl& decl, TemplateParamFrame& 
             // `template<class T, class U = T>` 可引用前一位 T。
             // 参考：clang/lib/Parse/ParseTemplate.cpp:Parser::ParseTypeParameter。
             if (match(TokenType::Assign)) {
-                if (check(TokenType::IntLiteral)) {
-                    const Token& lit = advance();
-                    IntLiteralValue lv = parseIntLiteral(lit.text, lit.location);
-                    param.defaultArg = TemplateArg::ofValue(lv.value, lv.type);
-                }
-                else if (check(TokenType::Minus)
-                         && m_pos + 1 < m_tokens.size()
-                         && m_tokens[m_pos + 1].is(TokenType::IntLiteral)) {
-                    advance();
-                    const Token& lit = advance();
-                    IntLiteralValue lv = parseIntLiteral(lit.text, lit.location);
-                    param.defaultArg = TemplateArg::ofValue(-lv.value, lv.type);
-                }
-                else if (check(TokenType::KwTrue) || check(TokenType::KwFalse)) {
-                    // 默认值也可以是 bool（`template <bool B = true>`）
-                    bool b = check(TokenType::KwTrue);
-                    advance();
-                    param.defaultArg = TemplateArg::ofValue(b ? 1 : 0, Type::makeBool());
-                }
-                else if (check(TokenType::CharLiteral)) {
-                    // 默认值也可以是字符（`template <char C = 'x'>`）
-                    const Token& tok = advance();
-                    int64_t val = 0;
-                    for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
-                    param.defaultArg = TemplateArg::ofValue(val, Type::makeChar());
-                }
-                else {
-                    param.defaultArg = TemplateArg::ofType(parseType());
-                }
+                // 默认实参按形参种类分流：类型走 type-id，非类型走统一值实参出口，
+                // 模板走模板名；不再按首 Token 猜测后把其余一律当类型。
+                param.defaultArg =
+                    TemplateArgumentParser(*this).parseDefault(param.kind);
                 param.hasDefault = true;
                 logParse(
                     "  [parse:template]   ★ default template argument: '{}' = {}\n",
@@ -1586,7 +1693,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             const Token& aliasTok = expect(TokenType::Identifier,
                                            "Expected alias name after 'using'");
             expect(TokenType::Assign, "Expected '=' in alias declaration");
-            TypePtr target = parseType();
+            TypePtr target = TypeIdParser(*this).parseTypeId();
             expect(TokenType::Semicolon, "Expected ';' after alias declaration");
             decl->typeAliases[aliasTok.text] = target;
             decl->typeAliasOrder.push_back(aliasTok.text);
@@ -1601,6 +1708,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             TypePtr target = parseType();
             const Token& aliasTok = expect(TokenType::Identifier,
                                            "Expected alias name in typedef");
+            target = TypeIdParser(*this).parseArraySuffix(target);
             expect(TokenType::Semicolon, "Expected ';' after typedef");
             decl->typeAliases[aliasTok.text] = target;
             decl->typeAliasOrder.push_back(aliasTok.text);
@@ -1685,22 +1793,8 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             m_pos = saved;
         }
 
-        // 普通方法与字段用 TokenCheckpoint 纯试探区分，判定后回滚游标和日志。
-        bool isMethod = false;
-        {
-            TokenCheckpoint cp(*this);
-            try {
-                parseType(); // 试探性解析：仅用于前进 token 流以观察后续符号
-                if (check(TokenType::Identifier)) {
-                    advance();
-                    if (check(TokenType::LParen)) {
-                        isMethod = true;
-                    }
-                }
-            } catch (const ParseError&) {
-                isMethod = false;
-            }
-        }   // 未 commit ⇒ 全状态回卷 + 试探日志整体废弃
+        // 普通方法与字段共用统一函数声明符前瞻，判定后回滚游标和日志。
+        bool isMethod = looksLikeFunctionDeclarator(false);
 
         if (isMethod) {
             auto method = parseMethodDecl(decl->name, access);
@@ -1719,6 +1813,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
                 TypePtr smType = parseType();   // 收 const/constexpr 前缀
                 const Token& smName = expect(TokenType::Identifier,
                                              "Expected static member name");
+                smType = TypeIdParser(*this).parseArraySuffix(smType);
                 ExprPtr smInit;
                 if (match(TokenType::Assign)) {
                     smInit = parseExpression();   // 类内初始化式（Sema 判 const 整型族）
@@ -1743,7 +1838,7 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             // 字段声明
             TypePtr fieldType = parseType();
             const Token& fieldName = expect(TokenType::Identifier, "Expected field name");
-            fieldType = parseArrayDeclaratorSuffix(fieldType);
+            fieldType = TypeIdParser(*this).parseArraySuffix(fieldType);
             expect(TokenType::Semicolon, "Expected ';' after field declaration");
 
             FieldInfo field;
@@ -1870,7 +1965,8 @@ std::vector<Parameter> Parser::parseParameterList() {
     int unnamedSeq = 0;   // 无名形参的合成名序号（每个参数列表独立编号）
     do {
         Parameter param;
-        param.type = parseType();
+        TypeIdParser types(*this);
+        param.type = types.parseTypeId();
         // [dcl.fct]：无名形参使用内部名字，避免与用户声明冲突；调用签名仍只依赖类型。
         if (check(TokenType::Comma) || check(TokenType::RParen)) {
             param.name = "$unnamed" + std::to_string(unnamedSeq++);
@@ -1884,6 +1980,7 @@ std::vector<Parameter> Parser::parseParameterList() {
             // 引用不到它，登记进去只会污染查找面。
             declareName(param.name, ScopeBit::Value);
         }
+        param.type = types.parseArraySuffix(param.type);
         params.push_back(param);
     } while (match(TokenType::Comma));
 
@@ -1939,48 +2036,46 @@ StmtPtr Parser::parseStatement() {
     // [stmt.ambig]：`S obj;` 与 `foo();`、`a < b > c;` 共享标识符前缀。
     // 先试探声明；失败时恢复游标，按表达式解析，不能仅凭 `<` 判为模板 id。
     if (check(TokenType::KwTypename) || check(TokenType::Identifier)) {
-        TypePtr type;
-        bool isDecl = false;
         std::string bareDeclName;   // 保留裸名声明的名字与位置，供提交后的日志和语义诊断使用。
         SourceLocation bareDeclLoc = peek().location;
-        {
-            TokenCheckpoint cp(*this);
-            try {
-                type = parseType();
-                if (check(TokenType::Identifier)) {
-                    isDecl = true;
-                } else if (check(TokenType::Semicolon)) {
-                    // 模板 id 无声明符候选需保留类型实参语法，包括限定者链上的模板 id。
-                    bool hasTemplIdSyntax = false;
-                    for (TypePtr t = type; t; t = t->nestedQualifier) {
-                        if (!t->templateArgs.empty()) { hasTemplIdSyntax = true; break; } // mrd 如果有参数
-                    }
-                    isDecl = hasTemplIdSyntax && isDeclaratorlessDecl(type);
-                    // 裸 `S;` 若不是值名，保留为无声明符的类型候选；可见性由 Sema 裁决。
-                    // 未知名字也保留到 Sema，使诊断与 lookupVisibleType 使用同一作用域规则。
-                    if (!isDecl && !hasTemplIdSyntax) {
-                        if (!isValueName(type->name)) {
-                            isDecl = true;
-                            bareDeclName = type->name;   // commit 后打日志
-                        }
+        ParseProbe probe(*this);
+        auto declType = probe.tryParse([&]() -> std::optional<TypePtr> {
+            TypePtr parsed = parseType();
+            bool isDecl = false;
+            std::string candidateName;
+            if (check(TokenType::Identifier)) {
+                isDecl = true;
+            } else if (check(TokenType::Semicolon)) {
+                // 模板 id 无声明符候选需保留类型实参语法，包括限定者链上的模板 id。
+                bool hasTemplIdSyntax = false;
+                for (TypePtr t = parsed; t; t = t->nestedQualifier) {
+                    if (!t->templateArgs.empty()) { hasTemplIdSyntax = true; break; } // mrd 如果有参数
+                }
+                isDecl = hasTemplIdSyntax && isDeclaratorlessDecl(parsed);
+                // 裸 `S;` 若不是值名，保留为无声明符的类型候选；可见性由 Sema 裁决。
+                // 未知名字也保留到 Sema，使诊断与 lookupVisibleType 使用同一作用域规则。
+                if (!isDecl && !hasTemplIdSyntax) {
+                    if (!isValueName(parsed->name)) {
+                        isDecl = true;
+                        candidateName = parsed->name;   // commit 后打日志
                     }
                 }
-                // 模板 id 的基名经活作用域表及 C++20 假定规则判断；不满足时回滚为比较链。
-                if (isDecl) {
-                    for (TypePtr t = type; t; t = t->nestedQualifier) {
-                        if (!t->templateArgs.empty()
-                            && !isTemplateNameInTemplateId(t->name)) {
-                            isDecl = false;
-                            break;
-                        }
-                    }
-                }
-            } catch (const ParseError&) {
-                isDecl = false;   // 类型解析失败 = 这不是声明（预期路径）
             }
-            if (isDecl) cp.commit();
-        }   // 未 commit ⇒ 全状态回卷 + 试探日志整体废弃
-        if (isDecl) {
+            // 模板 id 的基名经活作用域表及 C++20 假定规则判断；不满足时回滚为比较链。
+            if (isDecl) {
+                for (TypePtr t = parsed; t; t = t->nestedQualifier) {
+                    if (!t->templateArgs.empty()
+                        && !isTemplateNameInTemplateId(t->name)) {
+                        isDecl = false;
+                        break;
+                    }
+                }
+            }
+            if (!isDecl) return std::nullopt;
+            bareDeclName = std::move(candidateName);
+            return parsed;
+        });
+        if (declType.has_value()) {
             if (check(TokenType::Semicolon)) {   // 无声明符声明或裸名声明候选。
                 if (!bareDeclName.empty())
                     logParse("  [parse:stmt] '{}' 判为声明（type 位）\n",
@@ -1991,7 +2086,7 @@ StmtPtr Parser::parseStatement() {
                 empty->location = bareDeclLoc;
                 return empty;
             }
-            return parseVarDeclStmt(type);
+            return parseVarDeclStmt(*declType);
         }
     }
 
@@ -2020,22 +2115,12 @@ StmtPtr Parser::parseBlockStmt() {
 }
 
 // var-decl-stmt := IDENT ["=" expr | "(" args ")"] ";"；类型已由调用方解析。
-TypePtr Parser::parseArrayDeclaratorSuffix(TypePtr baseType) {
-    while (check(TokenType::LBracket)) {
-        advance();
-        ExprPtr sizeExpr = parseExpression();
-        expect(TokenType::RBracket, "Expected ']' after array size");
-        baseType = Type::makeArray(baseType, sizeExpr);
-    }
-    return baseType;
-}
-
 StmtPtr Parser::parseVarDeclStmt(TypePtr type) {
     auto loc = current().location;
     const Token& nameToken = expect(TokenType::Identifier, "Expected variable name");
     //  局部变量名登记进【当前作用域】（值位）—— 块作用域的普通名字。
     declareName(nameToken.text, ScopeBit::Value);
-    type = parseArrayDeclaratorSuffix(type);
+    type = TypeIdParser(*this).parseArraySuffix(type);
 
     ExprPtr init = nullptr;
     std::vector<ExprPtr> ctorArgs;
@@ -2561,41 +2646,29 @@ ExprPtr Parser::parsePostfixExpr() {
 ExprPtr Parser::parsePrimaryExpr() {
     auto loc = current().location;
 
-    // 整数字面量
-    if (check(TokenType::IntLiteral)) {
+    // 整型 / 字符 / 布尔字面量统一经 LiteralReader 解码，形态规则只此一份。
+    if (check(TokenType::IntLiteral) || check(TokenType::CharLiteral)
+        || check(TokenType::KwTrue) || check(TokenType::KwFalse)) {
         const Token& tok = advance();
-        // 形态（后缀/进制决定的类型）随节点带走 —— `int x = 4L;` 里 4L 是 long
-        // 而不是 int，后续 typeCompatible / 推导都按 long 走。
-        IntLiteralValue lv = parseIntLiteral(tok.text, tok.location);
-        auto expr = std::make_shared<IntLiteralExpr>(lv.value, lv.type);
-        expr->location = loc;
-        return expr;
-    }
-
-    // 字符字面量 'a'：词法已把转义翻译好，这里只把"字符"折算成"码点值"。
-    //  单字符 ⇒ 该字节的值；多字符字面量（'ab'，Implementation-defined）按
-    // "最后一个字符在最低字节"的常见实现折叠 —— 与 GCC/Clang 一致。
-    if (check(TokenType::CharLiteral)) {
-        const Token& tok = advance();
-        int64_t val = 0;
-        for (char ch : tok.text) val = (val << 8) | static_cast<unsigned char>(ch);
-        auto expr = std::make_shared<CharLiteralExpr>(val);
-        expr->location = loc;
-        logParse("  [parse:literal] '{}' ⇒ 字符码点 {}\n",
-                                 escapeCharText(tok.text), val);
-        return expr;
-    }
-
-    // 布尔字面量
-    if (check(TokenType::KwTrue)) {
-        advance();
-        auto expr = std::make_shared<BoolLiteralExpr>(true);
-        expr->location = loc;
-        return expr;
-    }
-    if (check(TokenType::KwFalse)) {
-        advance();
-        auto expr = std::make_shared<BoolLiteralExpr>(false);
+        auto lv = LiteralReader::tryRead(tok);
+        if (lv->kind == LiteralReader::Kind::Int) {
+            // 形态（后缀/进制决定的类型）随节点带走 —— `int x = 4L;` 里 4L 是 long
+            // 而不是 int，后续 typeCompatible / 推导都按 long 走。
+            auto expr = std::make_shared<IntLiteralExpr>(lv->value, lv->type);
+            expr->location = loc;
+            return expr;
+        }
+        if (lv->kind == LiteralReader::Kind::Char) {
+            // 字符字面量 'a'：词法已把转义翻译好，这里只把"字符"折算成"码点值"。
+            //  单字符 ⇒ 该字节的值；多字符字面量（'ab'，Implementation-defined）按
+            // "最后一个字符在最低字节"的常见实现折叠 —— 与 GCC/Clang 一致。
+            auto expr = std::make_shared<CharLiteralExpr>(lv->value);
+            expr->location = loc;
+            logParse("  [parse:literal] '{}' ⇒ 字符码点 {}\n",
+                                     escapeCharText(tok.text), lv->value);
+            return expr;
+        }
+        auto expr = std::make_shared<BoolLiteralExpr>(lv->value != 0);
         expr->location = loc;
         return expr;
     }
@@ -2696,23 +2769,17 @@ ExprPtr Parser::parsePrimaryExpr() {
         // 当前支持：foo<int>(x)（函数模板调用）、Cls<int>::value（类型限定成员）。
         // 仅当实参表后紧跟 '(' 或 '::' 才认作 template-id；否则 '<' 按比较运算解析。
         if (check(TokenType::Less) && isTemplateNameHere(name)) {
-            std::vector<TemplateArg> explicitArgs;
-            bool isTemplateId = false;
-            {
-                TokenCheckpoint cp(*this);
-                try {
-                    // parseTemplateArgumentList 自消费 '<' 与 '>'；
-                    // 其中 parseType 对非类型实参抛异常（如 a<b 里的 b 不是类型），
-                    // 异常即"这不是 template-id"的信号。
-                    explicitArgs = parseTemplateArgumentList();
-                    isTemplateId = check(TokenType::LParen) || check(TokenType::ColonColon); // class a= Box::<int>; 这种非法
-                } catch (const ParseError&) {
-                    isTemplateId = false;   // 语法错误 = 这不是 template-id（预期路径）
-                }
-                if (isTemplateId) cp.commit();
-            }   // 未 commit ⇒ 回卷 + 试探日志整体废弃
-            if (isTemplateId) {
-                expr->explicitTemplateArgs = std::move(explicitArgs);
+            ParseProbe probe(*this);
+            auto explicitArgs = probe.tryParse([&]() -> std::optional<std::vector<TemplateArg>> {
+                // parseTemplateArgumentList 自消费 '<' 与 '>'；
+                // 语法失败（如 a<b 里的 b 不是类型）即"这不是 template-id"的信号。
+                auto parsed = parseTemplateArgumentList();
+                if (check(TokenType::LParen) || check(TokenType::ColonColon))
+                    return parsed;
+                return std::nullopt;   // class a= Box::<int>; 这种非法
+            });
+            if (explicitArgs.has_value()) {
+                expr->explicitTemplateArgs = std::move(*explicitArgs);
                 logParse("  [parse] template-id: {}<{} explicit arg(s)>\n",
                     name, expr->explicitTemplateArgs.size());
 

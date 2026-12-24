@@ -105,9 +105,6 @@ private:
     // 参考 clang ParseTemplate.cpp: Parser::ParseTemplateArgumentList。
     // 例：Box<int>、Buf<4>、Buf<2+2>、Wrap<Box,int>；本入口消费两侧尖括号。
     std::vector<TemplateArg> parseTemplateArgumentList();
-    // 该 token 是否会继续一个（以字面量开头的）表达式 —— 用于区分
-    // 「裸字面量实参 Buf<4>」与「常量表达式实参 Buf<4+1>」。
-    static bool isExprContinuation(TokenType t);
 
     // 模板值实参中裸 > 结束实参，括号内恢复普通比较表达式。
     // 例：Buf<2+2>；大于比较使用 Buf<(2>1)>。
@@ -193,6 +190,18 @@ private:
         else m_logBuffers.back() += line;
     }
 
+    // ── 解析协作者 ──
+    // 判定、试探、字面量、类型 id 与模板实参各只有一个实现入口；
+    // 调用点只组合它们，不再手写首 Token 判断或 try/catch 回滚。
+    class ParseProbe;
+    class NameClassifier;
+    class LiteralReader;
+    class TypeIdParser;
+    class TemplateArgumentParser;
+
+    // 「类型 + 名字 + '('」的函数声明符前瞻；全局/成员两处共用同一判据。
+    bool looksLikeFunctionDeclarator(bool consumeLeadingVirtual);
+
     // ── 声明解析 ──
     // declaration := template-decl | class-decl | enum-decl | namespace-decl
     //              | type-alias-decl | global-var-decl | ['virtual'] function-decl
@@ -242,8 +251,6 @@ private:
     StmtPtr parseIfStmt();
     // while-stmt := 'while' '(' expr ')' stmt
     StmtPtr parseWhileStmt();
-    // 数组声明符后缀解析：在变量名后收可选的 `[ 常量表达式 ]`
-    TypePtr parseArrayDeclaratorSuffix(TypePtr baseType);
 
     StmtPtr parseForStmt();
     StmtPtr parseSwitchStmt();   // 主线 C 二批（[stmt.switch]）

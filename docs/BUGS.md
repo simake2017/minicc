@@ -5703,3 +5703,48 @@ const int a = 5; Box<a> g;
 ★ **边界**：依赖模板形参的实参（`Buf<N>`）仍保持 Type 形态交替换期；Sema 侧
 `lookupConstValue` 重解保留给依赖/未知名字/别名模板路径；限定值名（`N::k`）的
 Parser 短路未做；非整型 NTTP 常量表达式求值未扩展。
+
+## B96. Parser 四处手写判定不完整：默认实参猜形态 / 数组 type-id 缺后缀 / 模板实参表达式白名单漏比较（✅ 已修）
+
+- severity: medium（默认实参种类错误可静默把类型当值、数组 type-id 直接拒收合法程序、
+  比较表达式实参被截断）｜ status: **fixed** ｜ related:
+  `src/parse/parser.cpp` 的 `ParseProbe` / `NameClassifier` / `LiteralReader` /
+  `TypeIdParser` / `TemplateArgumentParser`，`src/sema/semantic_analyzer.cpp` 的
+  `foldValueArgument` / `materializeDefaultArgument`；docs/learn/85
+
+**现象**（用户带 `parser.cpp:242 / 613 / 1152 / 1179` 四处来问能否统一封装）：
+
+| 形态 | 修前 |
+|---|---|
+| `using A = int[3];` / `Box<int[3]>` / `void f(int p[3])` | 只有全局/字段/局部三处调数组后缀；纯类型位 `parseType()` 不认 `[` ⇒ 报错或丢数组 |
+| `template<int N = int>` | 默认实参四支都不中时落最后 `else parseType()` ⇒ 静默记成类型默认值 |
+| `template<int N = 1 + 2>` | 首 Token 命中 `IntLiteral` 后只吃 `1`，`+` 处 `expect('>')` 失败 |
+| `K<true < false>` / `L<'a' < 'b'>` | `isExprContinuation` 刻意排除 `<`/`>` ⇒ 露字面量专用分支，表达式截断 |
+| `template<int M=3, int N=M+1>` | 无默认值表达式求值；N 的依赖表达式不折叠 |
+
+**病灶**：判定与解析散落在调用点手写——模板实参四个首 Token 白名单 + 一个
+`isExprContinuation` 前瞻；默认实参用 token 形态猜四支；数组后缀只抄在三处；
+`TokenCheckpoint` 事务手写四份。同一类「这一位是什么」各有不完整版本。
+
+**修法**：收口为五个协作者——`ParseProbe`（`tryParse` 成功提交 / `lookahead` 永远
+回卷）、`NameClassifier`（名字角色按位谓词）、`LiteralReader`（三种字面量单点解码）、
+`TypeIdParser`（类型核 + 数组后缀，纯类型位 `parseTypeId()` 与名字后
+`parseArraySuffix()` 共用）、`TemplateArgumentParser`（模板实参列表 / 单实参类型与
+表达式分界 / 默认实参按 `TemplateParamKind` 分流）。值实参统一交给
+`ExpressionParser`，按消费后的 token 跨度与 AST 形态识别裸字面量以保留旧 `ofValue`
+形态与日志。Sema 新增 `foldValueArgument` 与 `materializeDefaultArgument`：
+默认值依赖表达式经 `substituteExpr(..., preserveValueTypes=true)` 替换后折叠，
+按形参类型做 `auto` 反推 / 窄化检查 / 形态归一；类模板与别名模板共用。
+Driver Phase 4 跳过多位全 NTTP 模板的固定演示实参。
+
+**验证**：新单测 `tests/unit/test_parser_collaborators.cpp` 14 例
+（`TemplateDefaultArgument.*` 11 / `TemplateArgumentExpression.*` 2 /
+`ArrayTypeId.*` 1）；集成正例 `test_tmpl_89_parser_defaults_arrays`（rc=255，
+clang++-18 双对拍）+ 错误用例 `test_tmpl_90_error_default_kind`（rc=1）、
+`test_tmpl_91_error_default_not_const`（rc=1）。全量 ctest **619/619**；
+既有 219 份集成基线**逐字节零漂移**，新增 3 份基线（219 → 222）。
+
+★ **边界**：完整 declarator（函数返回数组/数组引用/多维指针含义）；非整型 NTTP
+默认表达式（浮点/枚举/字面量类）；模板模板形参默认值仅接受模板名链；
+别名模板显式表达式实参仍走旧延迟折叠路径（`test_tmpl_76` 基线不动）；
+默认实参缓存键仍按显式实参列表计算。

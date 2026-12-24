@@ -124,6 +124,7 @@ add_executable(unit_tests
     tests/unit/test_qualified_self_type.cpp
     tests/unit/test_qualified_member_type.cpp
     tests/unit/test_builtin_std_scope.cpp
+    tests/unit/test_parser_collaborators.cpp
     src/lex/preprocessor.cpp
     src/sema/sfinae.cpp
     src/ast/constant_folder.cpp

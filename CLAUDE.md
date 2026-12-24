@@ -41,6 +41,30 @@
 
 ### 最近批次（完整记录）
 
+✅ **Parser 协作者收口 + 模板默认实参表达式 + 数组 type-id 已完成（BUGS.md B96，docs/learn/85）** ——
+★ 起点是用户带 `parser.cpp:242 / 613 / 1152 / 1179` 四处来问「判定是不是表达式/类型
+要不散落手写、统一封装、整体面向对象一点」。① **五个协作者**：`ParseProbe`
+（`tryParse` 成功提交 / `lookahead` 永远回卷；迁移函数声明符前瞻时误用 tryParse
+⇒ 成功提交游标停在 `(` 报 `Expected type name`，已修）、`NameClassifier`、
+`LiteralReader`、`TypeIdParser`（`parseTypeId()` + `parseArraySuffix`）、
+`TemplateArgumentParser`（`parseArgument` / `parseValueArgument` / `parseDefault(kind)`）。
+② **模板实参**：值实参统一交 `ExpressionParser`，按消费后 token 跨度+AST 认裸字面量
+保留旧 `ofValue` 形态/日志；比较表达式 `K<true < false>` / `L<'a' < 'b'>` 可过；
+裸 `Buf<4>` 与纯值名短路日志逐字节不变。③ **默认实参**：Parser 按
+`TemplateParamKind` 分流（Type→type-id / NonType→值表达式 / Template→模板名）；
+Sema 新增 `foldValueArgument` 与 `materializeDefaultArgument`（依赖表达式经
+`substituteExpr(..., preserveValueTypes=true)` 替换后折叠、auto 反推/窄化/形态归一），
+类模板与别名模板共用；`cloneExpr` 加 preserveValueTypes 开关避免既有基线漂移。
+④ **数组 type-id**：`using`/`typedef`/模板实参/形参/默认类型实参接 `TypeIdParser`。
+⑤ Driver Phase 4 跳过多位全 NTTP 模板的固定演示实参。
+测试 `test_parser_collaborators.cpp` **14 例** + 集成正例 tmpl_89（rc=**255**，双对拍
+clang）+ 负例 tmpl_90（rc=1 解析拒收）/ tmpl_91（rc=1 非恒定默认值）；
+全量 ctest **602 → 619/619**；集成基线 219 → **222**，**既有 219 份逐字节零漂移**。
+★ **边界**：完整 declarator（返回数组/数组引用）／非整型 NTTP 默认表达式／模板模板
+默认仅模板名链／别名模板显式表达式实参仍走旧延迟折叠（test_tmpl_76 基线不动）/
+默认实参缓存键仍按显式实参列表计算。
+
+
 ✅ **Parser 名字角色谓词收口 + 模板实参纯值名短路已完成（BUGS.md B95，docs/learn/84）** ——
 ★ 起点是用户指着 `parser.cpp:680` 问「**解析 type 没有判断是不是 var**」，随后提议
 「**封装成一个检测是不是类型或者 var 的函数，多处统一调用**」。① **谓词收口**
@@ -593,6 +617,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 74 | 限定拼写类内成员类型 + 不完整成员拒收（BUGS.md B92/B93） | learn/82 ｜ B92/B93 ｜ tests×3 |
 | 75 | 内置 std shim 进解析期名字表 std 层（BUGS.md B94） | learn/83 ｜ B94 ｜ tests×3 |
 | 76 | Parser 名字角色谓词收口 + 模板实参纯值名短路（BUGS.md B95） | learn/84 ｜ B95 ｜ tests×1 改契约 |
+| 77 | Parser 协作者收口 + 模板默认实参表达式 + 数组 type-id（BUGS.md B96） | learn/85 ｜ B96 ｜ tests×4 |
 
 ### 交接状态
 

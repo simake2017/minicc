@@ -1172,7 +1172,7 @@ ClassDeclPtr TemplateInstantiator::cloneNestedClass(
 // 深拷贝表达式结构，实例的类型注解由语义分析重新计算。
 // 参考 clang/Sema/TreeTransform.h: TransformExpr。
 ExprPtr TemplateInstantiator::cloneExpr(
-    ExprPtr expr, const TypeSubstitution& subst) {
+    ExprPtr expr, const TypeSubstitution& subst, bool preserveValueTypes) {
 
     if (!expr) return nullptr;
 
@@ -1220,7 +1220,9 @@ ExprPtr TemplateInstantiator::cloneExpr(
                 std::cout << std::format(
                     "    [subst] ★ NTTP value substitution: VarExpr '{}' → IntLiteral {}\n",
                     e.name, it->second.value);
-                auto lit = std::make_shared<IntLiteralExpr>(it->second.value);
+                auto lit = std::make_shared<IntLiteralExpr>(
+                    it->second.value,
+                    preserveValueTypes ? it->second.valueType : nullptr);
                 lit->location = e.location;
                 return lit;
             }
@@ -1244,7 +1246,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Binary: {
             auto& e = static_cast<BinaryExpr&>(*expr);
             auto cloned = std::make_shared<BinaryExpr>(
-                e.op, cloneExpr(e.left, subst), cloneExpr(e.right, subst));
+                e.op, cloneExpr(e.left, subst, preserveValueTypes), cloneExpr(e.right, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
@@ -1252,7 +1254,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Unary: {
             auto& e = static_cast<UnaryExpr&>(*expr);
             auto cloned = std::make_shared<UnaryExpr>(
-                e.op, cloneExpr(e.operand, subst));
+                e.op, cloneExpr(e.operand, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
@@ -1262,17 +1264,17 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Conditional: {
             auto& e = static_cast<ConditionalExpr&>(*expr);
             auto cloned = std::make_shared<ConditionalExpr>(
-                cloneExpr(e.condition, subst),
-                cloneExpr(e.thenExpr, subst),
-                cloneExpr(e.elseExpr, subst));
+                cloneExpr(e.condition, subst, preserveValueTypes),
+                cloneExpr(e.thenExpr, subst, preserveValueTypes),
+                cloneExpr(e.elseExpr, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
         case NodeKind::Comma: {
             auto& e = static_cast<CommaExpr&>(*expr);
             auto cloned = std::make_shared<CommaExpr>(
-                cloneExpr(e.left, subst),
-                cloneExpr(e.right, subst));
+                cloneExpr(e.left, subst, preserveValueTypes),
+                cloneExpr(e.right, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
@@ -1281,10 +1283,10 @@ ExprPtr TemplateInstantiator::cloneExpr(
             auto& e = static_cast<CallExpr&>(*expr);
             std::vector<ExprPtr> clonedArgs;
             for (auto& arg : e.arguments) {
-                clonedArgs.push_back(cloneExpr(arg, subst));
+                clonedArgs.push_back(cloneExpr(arg, subst, preserveValueTypes));
             }
             auto cloned = std::make_shared<CallExpr>(
-                cloneExpr(e.callee, subst), std::move(clonedArgs));
+                cloneExpr(e.callee, subst, preserveValueTypes), std::move(clonedArgs));
             cloned->location = e.location;
             cloned->isCtorCall = e.isCtorCall;
             cloned->ctorClassType = e.ctorClassType;
@@ -1294,7 +1296,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Member: {
             auto& e = static_cast<MemberExpr&>(*expr);
             auto cloned = std::make_shared<MemberExpr>(
-                cloneExpr(e.object, subst), e.memberName, e.isArrow);
+                cloneExpr(e.object, subst, preserveValueTypes), e.memberName, e.isArrow);
             cloned->location = e.location;
             cloned->isTypeAccess = e.isTypeAccess;
             cloned->isMethodCall = e.isMethodCall;
@@ -1316,7 +1318,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Index: {
             auto& e = static_cast<IndexExpr&>(*expr);
             auto cloned = std::make_shared<IndexExpr>(
-                cloneExpr(e.object, subst), cloneExpr(e.index, subst));
+                cloneExpr(e.object, subst, preserveValueTypes), cloneExpr(e.index, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
@@ -1333,7 +1335,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
             auto cloned = std::make_shared<NewExpr>(e.className);
             cloned->location = e.location;
             for (auto& arg : e.constructorArgs) {
-                cloned->constructorArgs.push_back(cloneExpr(arg, subst));
+                cloned->constructorArgs.push_back(cloneExpr(arg, subst, preserveValueTypes));
             }
             return cloned;
         }
@@ -1342,7 +1344,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::DynamicCast: {
             auto& e = static_cast<DynamicCastExpr&>(*expr);
             auto cloned = std::make_shared<DynamicCastExpr>(
-                e.targetClassName, cloneExpr(e.operand, subst));
+                e.targetClassName, cloneExpr(e.operand, subst, preserveValueTypes));
             cloned->location = e.location;
             return cloned;
         }
@@ -1362,7 +1364,7 @@ ExprPtr TemplateInstantiator::cloneExpr(
         case NodeKind::Delete: {
             auto& e = static_cast<DeleteExpr&>(*expr);
             auto cloned = std::make_shared<DeleteExpr>(
-                cloneExpr(e.pointerExpr, subst), e.isArray);
+                cloneExpr(e.pointerExpr, subst, preserveValueTypes), e.isArray);
             cloned->location = e.location;
             return cloned;
         }

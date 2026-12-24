@@ -315,6 +315,19 @@ private:
                                 const TypePtr& templateIdType,
                                 SourceLocation loc);
 
+    // 把表达式形态的非类型实参折叠为常量值（[temp.arg.nontype]/1）。
+    // 成功时写回 value/valueType 并清空 valueExpr；非表达式实参直接返回 true。
+    // 失败返回 false，由调用方选择硬错误或 SFINAE 软失败。
+    bool foldValueArgument(TemplateArg& arg);
+
+    // 物化一个省略的默认模板实参（[temp.param]/12）：类型实参按前序绑定替换，
+    // 值实参替换依赖表达式后常量折叠，再按形参类型检查并归一形态。
+    // 失败返回 nullopt，failureReason 说明原因。
+    std::optional<TemplateArg> materializeDefaultArgument(
+        const TemplateParam& param,
+        const TemplateInstantiator::TypeSubstitution& prior,
+        std::string& failureReason);
+
     // ── 类模板特化择优（[temp.class.spec.match]）──
     // 从「全特化 / 偏特化 / 主模板」中选出实参表该用哪个版本：
     //   ① 全特化 specPattern 与实参逐位类型相等 → 命中即用

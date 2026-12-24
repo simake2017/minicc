@@ -163,6 +163,12 @@ public:
     //       (T&&, {T := int&}) → int& && 折叠为 int&（万能引用落地）
     TypePtr substituteType(TypePtr type, const TypeSubstitution& subst);
 
+    // 对表达式做形参替换（公开入口：依赖默认实参等使用点在实例化之外复用克隆规则）。
+    ExprPtr substituteExpr(ExprPtr expr, const TypeSubstitution& subst,
+                           bool preserveValueTypes = false) {
+        return cloneExpr(std::move(expr), subst, preserveValueTypes);
+    }
+
     // decltype 求值回调（见 DecltypeEvaluator 注释）。
     // nullptr（默认，单元测试路径）→ 替换时不求值，Decltype 节点原样保留。
     // Sema 构造时会把自己挂上（setDecltypeEvaluator）。
@@ -196,7 +202,8 @@ private:
     // ── AST 深拷贝与类型替换 ──
     // 对应 clang TreeTransform 的递归重建思想：逐节点克隆，类型位置套用 substituteType；
     // 克隆产物不携带旧的语义分析结果，交回语义分析器重新检查（两阶段查找的第二阶段）
-    ExprPtr cloneExpr(ExprPtr expr, const TypeSubstitution& subst);
+    ExprPtr cloneExpr(ExprPtr expr, const TypeSubstitution& subst,
+                      bool preserveValueTypes = false);
     StmtPtr cloneStmt(StmtPtr stmt, const TypeSubstitution& subst);
     FuncDeclPtr cloneMethod(FuncDeclPtr method, const TypeSubstitution& subst,
                             const std::string& newClassName);
