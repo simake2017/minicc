@@ -5748,3 +5748,47 @@ clang++-18 双对拍）+ 错误用例 `test_tmpl_90_error_default_kind`（rc=1�
 默认表达式（浮点/枚举/字面量类）；模板模板形参默认值仅接受模板名链；
 别名模板显式表达式实参仍走旧延迟折叠路径（`test_tmpl_76` 基线不动）；
 默认实参缓存键仍按显式实参列表计算。
+
+## B97. M0 运算符重载缺失：`operator[]/=/()/*/++` 与非成员 `<` 全线拒收（✅ 已实现）
+
+- severity: high（主线 M 硬门槛：没有运算符重载，`vector` 等容器接口无法声明/自举）
+  ｜ status: **fixed** ｜ related: `src/parse/parser.cpp` 的 `parseOperatorName` /
+  `looksLikeFunctionDeclarator` / `parseFunctionDecl`，`include/token.h` +
+  `src/lex/lexer.cpp` 的 `++`，`src/sema/semantic_analyzer.cpp` 的
+  `resolveBinaryOperatorOverload` / `resolveUnaryOperatorOverload` /
+  `collect*OperatorCandidates` / `selectOperatorCandidate` / `buildOperatorCall` /
+  `synthesizeSpecialMembers`，`src/codegen/codegen.cpp` 的 `operatorCall` 分支与
+  `emitReferenceResultLoad` / `emitValueExpr`；docs/learn/87
+
+**现象**（clang++-18 对拍，修前全部解析拒收）：成员 `int& operator[](int)`（期望 rc=25）、
+`S& operator=(const S&)`（rc=6）、`int operator()(int)`（rc=7）、`int& operator*()` +
+`It& operator++()`（rc=6）、非成员 `bool operator<(const S&, const S&)`（rc=5）全部
+`rc=1` 或行为错位；`v[1] = 25` 无 `operator[]` 通道、用户 `operator=` 被合成版覆盖、
+`a < b` 落回内置 bool 比较返回 0。
+
+**病灶**：
+① Parser 只认 `Identifier` 函数名，`operator@` 无法解析；`++` 未进词法；
+② Sema 没有成员/非成员运算符候选集与统一裁决，`IndexExpr` 只认 at()/set() 教学约定；
+③ CodeGen 没有运算符调用发射，引用返回被当值返回（`int r1 = echo(a)` 把返回地址当 int 存，
+`test_tmpl_15` rc 不稳定 149/53）、`v[i] = x` 无法写回引用。
+
+**修法**：
+① `parseOperatorName` 规范化 `operator[]/()/+=...`，`looksLikeFunctionDeclarator` 认运算符声明，
+非成员 `operator[]/()/=` 按 clang 文案拒收；词法新增 `++` 与前缀 `UnaryOp::PreInc`；
+② AST 保留原运算节点 + `operatorCall` 合成 `CallExpr`；Sema 收集成员候选（类层次 BFS，
+派生类同名隐藏基类）与非成员候选，`selectOperatorCandidate` 按引用绑定 + 精确/转换 rank
+择优，并列报 clang 式歧义，缺候选报 `invalid operands...` / `does not provide a call
+operator`；用户 `operator=` 打 `CopyAssign/MoveAssign` 特别成员标防重复合成；
+③ `operatorSafeName` 保证 `operator+`/`operator<` 等不撞汇编符号，`operator=` 保持旧拼写；
+CodeGen 消费 `operatorCall`，引用返回交地址、值语境 `emitValueExpr` 按宽度加载，
+`v[i] = x` 经 `operator[]` 返回地址写回。
+
+**验证**：单测 `tests/unit/test_operator_overload.cpp` 11 例；集成正例
+`test_basics_71_operator_overload`（rc=127，双对拍 clang）；错误用例 test_basics_72/73/74
+（invalid operands / 非成员 operator[] / expression is not assignable）；
+突变 `tools/verify-operator-overload-mutations.py` 3/3 两侧全红；全量 ctest 631/631；
+集成 226 份逐字节零差异，其中 `test_tmpl_15_deduce_forms` 的 run-rc 由不稳定旧值修正为 0
+（与 clang 一致，属引用返回值加载修复的有意漂移）。
+
+★ **边界**：仅六类 M0 运算符；`operator->`/new/delete/转换运算符/后缀 `++`/复合赋值未做；
+不做重写候选；模板运算符函数、默认实参、ref-qualifier、返回局部引用诊断未覆盖。

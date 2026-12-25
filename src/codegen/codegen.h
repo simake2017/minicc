@@ -102,6 +102,8 @@ private:
     // 类按值返回使用 sret 隐藏缓冲，调用方与定义方共用返回类型判据。
     // 例：S x=f(); 可直接用 x 的槽作缓冲；显式实参寄存器随隐藏参数右移。
     bool m_fnReturnsClassByValue = false;  // 当前【定义中】的函数按值返回类
+    // 当前函数返回引用时，return 语句交出被引用对象的地址（引用在汇编层就是地址）。
+    bool m_fnReturnsReference = false;
     int  m_sretPtrSlot = -1;               // 隐藏返回缓冲指针的栈槽（rbp 负偏移）
     uint32_t m_sretValueSize = 0;          // 返回类型（类）的大小
     // ★ 哨兵不能用 -1：rbp 偏移【全是负数】⇒ -1 是一个合法槽位！
@@ -126,6 +128,19 @@ private:
     // findRefLocal：按名字查"当前作用域里可见的引用绑定"（作用域链由内向外扫）。
     // 查不到返回 nullptr ⇒ 该名字不是引用 ⇒ 走普通局部/全局路径。
     const RefLocalInfo* findRefLocal(const std::string& name) const;
+    // 引用返回值的按值读取：rax 当前是被引用对象地址（或标量值），若表达式类型
+    // 为标量引用则按所指宽度间接加载到 rax；类/数组引用保持地址（类值约定）。
+    // 锚点：clang CGExpr.cpp:EmitLoadOfLValue（[conv.lval] 对引用结果的取载）。
+    // 动机：引用在汇编层是地址，但表达式类型在项目中保留引用形态；
+    //       值语境（return *it; / v[1]）必须加载，目标语境（v[1] = x）不加载。
+    // demo：It& operator*() 返回 int& ⇒ `return *i;` 需 movl (%rax), %eax。
+    void emitReferenceResultLoad(const TypePtr& type);
+    // 值语境求表达式：先 emitExpr，再对【引用类型的标量结果】做 [conv.lval] 加载。
+    // 动机：函数/运算符返回 T& 时汇编层 rax 是地址，但作为值消费（赋值右值、
+    //       算术操作数、实参、return 值）必须先取出被引用对象的值。
+    // 锚点：clang CodeGenFunction::EmitScalarExpr / EmitLoadOfLValue。
+    // demo：T& echo(T& x); int r = echo(a); ⇒ call 后 movl (%rax), %eax。
+    void emitValueExpr(const ExprPtr& expr);
     // emitAddressOf：取一个左值的地址（rax = &obj）。
     //   局部标量 → leaq 槽；局部类对象 → leaq 槽；全局 → leaq 标签；
     //   引用变量/形参 → 读它持有的地址；成员 → 对象地址 + 字段偏移；

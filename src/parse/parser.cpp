@@ -1001,11 +1001,84 @@ bool Parser::looksLikeFunctionDeclarator(bool consumeLeadingVirtual) {
         if (consumeLeadingVirtual && check(TokenType::KwVirtual)) advance();
         (void)parseType();
         if (check(TokenType::Identifier)) {
+            // `T operator@(...)`：operator 后跟可重载运算符记号，也是函数声明符。
+            if (current().text == "operator") {
+                advance();
+                switch (current().type) {
+                    case TokenType::LParen:
+                    case TokenType::LBracket:
+                    case TokenType::Plus:
+                    case TokenType::PlusPlus:
+                    case TokenType::Minus:
+                    case TokenType::Star:
+                    case TokenType::Slash:
+                    case TokenType::Percent:
+                    case TokenType::Ampersand:
+                    case TokenType::Pipe:
+                    case TokenType::Caret:
+                    case TokenType::Tilde:
+                    case TokenType::Bang:
+                    case TokenType::Assign:
+                    case TokenType::EqualEqual:
+                    case TokenType::BangEqual:
+                    case TokenType::Less:
+                    case TokenType::Greater:
+                    case TokenType::LessEqual:
+                    case TokenType::GreaterEqual:
+                    case TokenType::AmpAmp:
+                    case TokenType::PipePipe:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
             advance();
             if (check(TokenType::LParen)) return true;
         }
         return false;
     });
+}
+
+// 可重载运算符名字的规范化拼写；与 Sema 的运算符查找/符号编码口径一致。
+std::string Parser::parseOperatorName() {
+    if (!(check(TokenType::Identifier) && current().text == "operator")) {
+        error("Expected 'operator'");
+    }
+    advance(); // 吃掉 operator
+    if (match(TokenType::LParen)) {
+        expect(TokenType::RParen, "Expected ')' in operator()");
+        return "operator()";
+    }
+    if (match(TokenType::LBracket)) {
+        expect(TokenType::RBracket, "Expected ']' in operator[]");
+        return "operator[]";
+    }
+    const Token& tok = advance();
+    switch (tok.type) {
+        case TokenType::Plus:         return "operator+";
+        case TokenType::PlusPlus:     return "operator++";
+        case TokenType::Minus:        return "operator-";
+        case TokenType::Star:         return "operator*";
+        case TokenType::Slash:        return "operator/";
+        case TokenType::Percent:      return "operator%";
+        case TokenType::Ampersand:    return "operator&";
+        case TokenType::Pipe:         return "operator|";
+        case TokenType::Caret:        return "operator^";
+        case TokenType::Tilde:        return "operator~";
+        case TokenType::Bang:         return "operator!";
+        case TokenType::Assign:       return "operator=";
+        case TokenType::EqualEqual:   return "operator==";
+        case TokenType::BangEqual:    return "operator!=";
+        case TokenType::Less:         return "operator<";
+        case TokenType::Greater:      return "operator>";
+        case TokenType::LessEqual:    return "operator<=";
+        case TokenType::GreaterEqual: return "operator>=";
+        case TokenType::AmpAmp:       return "operator&&";
+        case TokenType::PipePipe:     return "operator||";
+        default:
+            errorAt(tok, std::format("'{}' is not an overloadable operator",
+                                     tok.text));
+    }
 }
 
 // ─── 全局变量声明 ─────────────────────────────────────────────────────────────
@@ -1953,9 +2026,24 @@ FuncDeclPtr Parser::parseFunctionDecl(bool isVirtual, const std::string& ownerCl
     // 返回类型
     decl->returnType = parseType();
 
-    // 函数名
-    const Token& nameToken = expect(TokenType::Identifier, "Expected function name");
-    decl->name = nameToken.text;
+    // 函数名：普通标识符或 operator@ 运算符名
+    Token nameToken = current();
+    if (check(TokenType::Identifier) && current().text == "operator") {
+        decl->name = parseOperatorName();
+    } else {
+        nameToken = expect(TokenType::Identifier, "Expected function name");
+        decl->name = nameToken.text;
+    }
+
+    // [over.oper]/1：operator[] / operator() / operator= 只能作为非静态成员函数声明。
+    // 锚点：clang Parser::ParseCXXMemberDeclarator 后 Sema::ActOnFunctionDeclarator
+    //       报 "overloaded 'operator[]' must be a non-static member function"。
+    if (ownerClass.empty()
+        && (decl->name == "operator[]" || decl->name == "operator()"
+            || decl->name == "operator=")) {
+        errorAt(nameToken, "overloaded '" + decl->name
+            + "' must be a non-static member function");
+    }
 
     // [class.ctor]/1：构造函数不得有返回类型。
     //   clang: ParseDeclarationSpecifiers → DeclSpec::setFunctionSpecConstructor 后
@@ -2627,6 +2715,14 @@ ExprPtr Parser::parseMultiplicativeExpr() {
 
 // unary := ("-" | "!" | "&" | "*") unary | postfix。
 ExprPtr Parser::parseUnaryExpr() {
+    if (check(TokenType::PlusPlus)) {
+        auto loc = current().location;
+        advance();
+        ExprPtr operand = parseUnaryExpr();
+        auto expr = std::make_shared<UnaryExpr>(UnaryOp::PreInc, operand);
+        expr->location = loc;
+        return expr;
+    }
     if (check(TokenType::Minus) || check(TokenType::Bang)
         || check(TokenType::Ampersand) || check(TokenType::Star)) {
         auto loc = current().location;

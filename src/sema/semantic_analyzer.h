@@ -634,6 +634,46 @@ private:
     TypePtr inferUnary(UnaryExpr& expr);
     // 函数调用：记录实参左值性 → 普通函数 → 模板推导决议（S2~S6）
     TypePtr inferCall(CallExpr& expr);
+    // [over.oper]：运算符重载决议。命中后回填合成 CallExpr，原有运算节点保留。
+    bool resolveBinaryOperatorOverload(BinaryExpr& expr, TypePtr leftType,
+                                       TypePtr rightType);
+    bool resolveUnaryOperatorOverload(UnaryExpr& expr, TypePtr operandType);
+    // 沿类层次查找用户声明的单参 operator=；合成的特殊成员不参与。
+    FuncDeclPtr findUserAssignOperator(const std::string& className,
+                                       TypePtr valueType) const;
+
+    // [over.match.oper] 运算符重载候选：成员候选的显式实参不含隐式对象，
+    // 非成员候选含全部操作数；两者统一按 rank 择优。
+    struct OperatorCandidate {
+        FuncDeclPtr decl;
+        bool isMember = false;
+        std::string memberClass;
+        std::vector<TypePtr> argTypes;
+        std::vector<bool> argIsLValue;
+    };
+    // 沿对象类及基类查找同名成员运算符（派生类声明即隐藏基类同名成员）。
+    std::vector<OperatorCandidate> collectMemberOperatorCandidates(
+        const std::string& objectClass, const std::string& opName,
+        size_t arity, const std::vector<TypePtr>& argTypes,
+        const std::vector<bool>& argIsLValue) const;
+    // 收集全局声明的非成员运算符（排除默认合成成员与模板实例产物）。
+    std::vector<OperatorCandidate> collectFreeOperatorCandidates(
+        const std::string& opName, const std::vector<TypePtr>& argTypes,
+        const std::vector<bool>& argIsLValue) const;
+    // 统一可行性与优劣裁决：精确匹配 > 隐式转换；并列最佳报歧义。
+    bool selectOperatorCandidate(const std::string& opName,
+        const std::vector<OperatorCandidate>& candidates,
+        const std::vector<TypePtr>& operandTypes,
+        const SourceLocation& loc,
+        OperatorCandidate& out);
+    // 构造合成的成员/非成员调用节点；CodeGen 复用普通调用发射通道。
+    ExprPtr buildOperatorCall(const OperatorCandidate& cand,
+                              const ExprPtr& objectExpr,
+                              const std::vector<ExprPtr>& args,
+                              const SourceLocation& loc);
+    // 类层次里是否有同名方法（用于区分"根本没声明"与"声明了但不可行"）。
+    bool classDeclaresMethodInHierarchy(const std::string& className,
+                                        const std::string& methodName) const;
     // 成员访问 obj.x / p->x：字段查布局表(得偏移)，方法查类声明
     TypePtr inferMember(MemberExpr& expr);
     /** 成员访问/成员调用的对象类型归一（[expr.ref]）：剥引用 / 剥 const 可任意

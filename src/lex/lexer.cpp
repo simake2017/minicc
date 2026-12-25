@@ -62,6 +62,7 @@ const char* tokenTypeName(TokenType t) {
         case TokenType::KwVoid:        return "void";
         case TokenType::KwWhile:       return "while";
         case TokenType::Plus:          return "+";
+        case TokenType::PlusPlus:      return "++";
         case TokenType::Minus:         return "-";
         case TokenType::Star:          return "*";
         case TokenType::Slash:         return "/";
@@ -352,6 +353,7 @@ Token Lexer::scanOperator() {
             if (n == '=') { advance(); return makeToken(TokenType::MinusAssign, "-=", loc); }
             return makeToken(TokenType::Minus, "-", loc);
         case '+':
+            if (n == '+') { advance(); return makeToken(TokenType::PlusPlus, "++", loc); }
             if (n == '=') { advance(); return makeToken(TokenType::PlusAssign, "+=", loc); }
             return makeToken(TokenType::Plus, "+", loc);
         case '*':

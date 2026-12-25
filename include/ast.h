@@ -155,6 +155,9 @@ struct BinaryExpr : Expression {
     BinaryOp op;
     ExprPtr  left;
     ExprPtr  right;
+    // [over.binary]：Sema 命中运算符重载后回填合成的调用节点；
+    // CodeGen 看到非空就走既有函数/成员调用发射，不再发内联算术指令。
+    ExprPtr  operatorCall;
     BinaryExpr(BinaryOp o, ExprPtr l, ExprPtr r)
         : Expression(NodeKind::Binary), op(o),
           left(std::move(l)), right(std::move(r)) {}
@@ -182,6 +185,7 @@ enum class UnaryOp : uint8_t {
     Not,    // !x
     Addr,   // &x —— 取地址 [expr.unary.op]/3
     Deref,  // *x —— 解引用 [expr.unary.op]/1
+    PreInc, // ++x —— 前缀自增 [expr.pre.incr]
 //  一元 '*' 与二元的 '*' 同形，靠【位置】区分：有左操作数才是乘法。
 // 与 '&'（取地址 vs 位与/引用）完全同构的判据，见 parseUnaryExpr。
 };
@@ -190,6 +194,7 @@ enum class UnaryOp : uint8_t {
 struct UnaryExpr : Expression {
     UnaryOp op;
     ExprPtr operand;
+    ExprPtr operatorCall;
     UnaryExpr(UnaryOp o, ExprPtr e)
         : Expression(NodeKind::Unary), op(o), operand(std::move(e)) {}
 
@@ -267,6 +272,8 @@ struct IndexExpr : Expression {
 // 空串 = 类里没有对应约定方法 ⇒ CodeGen 退回硬拼（把报错留给链接期）。
     std::string atSymbol;
     std::string setSymbol;
+    // [over.sub]：成员 operator[] 命中后的合成调用；非空时优先于 at/set 约定。
+    ExprPtr    operatorCall;
     IndexExpr(ExprPtr obj, ExprPtr idx)
         : Expression(NodeKind::Index),
           object(std::move(obj)), index(std::move(idx)) {}
@@ -671,10 +678,16 @@ inline bool isAddressableExpr(const ExprPtr& expr) {
         }
         case NodeKind::Unary: {
             auto un = std::static_pointer_cast<UnaryExpr>(expr);
+            if (un->operatorCall && un->resolvedType
+                && un->resolvedType->isLValueReference())
+                return true;                  // 重载运算符返回左值引用：结果是地址
             return un->op == UnaryOp::Deref;  // *p：指针值就是地址
         }
         case NodeKind::Index: {
             auto idx = std::static_pointer_cast<IndexExpr>(expr);
+            if (idx->operatorCall && idx->resolvedType
+                && idx->resolvedType->isLValueReference())
+                return true;                  // operator[] 返回左值引用：结果是地址
             TypePtr objType = idx->object->resolvedType;
             if (objType && objType->isReference()) objType = objType->referencedType;
             // 裸数组 / 指针的下标是真正的对象访问 ⇒ 可寻址；

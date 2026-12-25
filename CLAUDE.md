@@ -11,8 +11,8 @@
 
 ## 项目快照（已盘点，勿重复摸底）
 - 管线：预处理器 → Lexer → Parser → SemanticAnalyzer → TemplateInstantiation → CodeGen（x86-64 AT&T .s）→ 自研链接器，约 18695 行 C++20，全阶段中文日志
-- 已有：基础类型/auto/指针/左右值引用/const、类/public 继承/虚函数+vtable、new、类模板（仅显式实参）、if/while、字符串字面量、GCC 风格 mangling
-- 缺口优先级：✅ P0 函数模板实参推导（S1~S6）✅ P0 预处理器（#include/#define/条件编译/pragma once）→ 下一项：**构造/析构** → 自动链接出可执行文件 → P2 for/break/continue、常量折叠、数组/enum/namespace
+- 已有：基础类型/auto/指针/左右值引用/const、类/public 继承/虚函数+vtable、new、类模板（仅显式实参）、if/while、字符串字面量、GCC 风格 mangling、运算符重载（M0：成员 `[]`/`=`/`()`/`*`/前缀 `++`、非成员 `<`，learn/87）
+- 缺口优先级：✅ P0 函数模板实参推导（S1~S6）✅ P0 预处理器 ✅ M0 运算符重载（learn/87）→ 下一项：**按 docs/ROADMAP.md §0 执行序**（主线 L1 `sizeof`/`alignof` 与主线 M1 vector）
 - 扩展点已定位：parseTemplateDecl 仅类模板分支（src/parser.cpp:264）；TemplateInstantiator 的 substituteType/clone* 引擎可复用于函数模板；符号表单符号需改候选集
 
 ## 交付三件套（每个子阶段必须全部产出，缺一不算完成）
@@ -40,6 +40,29 @@
 ★ 下面的**历史索引表**一行一批，产物列指向 `docs/learn/NN` 与 `docs/BUGS.md` 的 B 编号 —— 按批号查详版，不必翻全文。
 
 ### 最近批次（完整记录）
+
+✅ **字面量形态判定收口到 `LiteralReader` 已完成（commit 7556938，docs/learn/86）** ——
+`parseValueArgument()` 原先按 token 跨度逐 token `static_cast` 判裸字面量；新增
+`LiteralReader`（`tryRead` / `classifyAst` / `classifyWritten` / `decodeChar`）
+统一回答「字面量长什么样」，`TemplateArgumentParser` 只保留 `ofValue` / `valueExpr`
+分流与日志策略；裸整型/布尔/字符/负整型形态与旧日志逐字节不变。
+
+✅ **M0 运算符重载已完成（BUGS.md B97，docs/learn/87）** ——
+★ 起点：主线 M 硬门槛（没有 `operator[]`，vector 连接口都声明不出来）。① **Parser/词法**：
+`parseOperatorName` 规范化 `operator[]/()/+=...`、`looksLikeFunctionDeclarator` 认运算符声明、
+非成员 `operator[]/()/=` 按 clang 文案拒收；`++` 词法 + 前缀 `UnaryOp::PreInc`。
+② **Sema**：保留原运算 AST 节点 + `operatorCall` 合成 `CallExpr`；成员候选（类层次 BFS、
+派生同名隐藏基类）与非成员候选统一进 `selectOperatorCandidate`（引用绑定 + 精确/转换 rank、
+并列报 clang 式歧义）；覆盖成员 `[]`/`=`/`()`/`*`/前缀 `++` 与非成员 `<`；
+用户 `operator=` 打 `CopyAssign/MoveAssign` 特别成员标防重复合成。
+③ **CodeGen/符号**：`operatorSafeName` 避免 `operator+`/`<` 净化撞标签（`operator=` 保持旧拼写零漂移）；
+CodeGen 消费 `operatorCall`，引用返回交地址 + 值语境 `emitValueExpr` 加载（顺带修正
+`test_tmpl_15` run-rc 为与 clang 一致的 0，属有意漂移）。
+测试：单测 `test_operator_overload.cpp` **11 例** + 集成正例 test_basics_71（rc=**127**，
+双对拍 clang）+ 错误用例 test_basics_72/73/74；突变 `tools/verify-operator-overload-mutations.py`
+**3/3 两侧全红**；全量 ctest **631/631**；集成 **226 份逐字节零差异**（新增 4 份含 learn/86 后基线）。
+★ **边界**：仅 M0 六类；`operator->`/new/delete/转换运算符/后缀 `++`/复合赋值、重写候选、
+模板运算符函数与 ref-qualifier 未做。
 
 ✅ **Parser 协作者收口 + 模板默认实参表达式 + 数组 type-id 已完成（BUGS.md B96，docs/learn/85）** ——
 ★ 起点是用户带 `parser.cpp:242 / 613 / 1152 / 1179` 四处来问「判定是不是表达式/类型
@@ -618,6 +641,8 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 75 | 内置 std shim 进解析期名字表 std 层（BUGS.md B94） | learn/83 ｜ B94 ｜ tests×3 |
 | 76 | Parser 名字角色谓词收口 + 模板实参纯值名短路（BUGS.md B95） | learn/84 ｜ B95 ｜ tests×1 改契约 |
 | 77 | Parser 协作者收口 + 模板默认实参表达式 + 数组 type-id（BUGS.md B96） | learn/85 ｜ B96 ｜ tests×4 |
+| 78 | 字面量形态判定收口到 LiteralReader（commit 7556938） | learn/86 ｜ tests×1 改契约 |
+| 79 | M0 运算符重载（BUGS.md B97） | learn/87 ｜ B97 ｜ tests×5 |
 
 ### 交接状态
 
@@ -637,7 +662,7 @@ vbase 偏移 / 协变返回的双调整（B65 族）/ construction vtable / 菱�
 **§0.2 主线 L 对象模型与布局**（★ 2026-11-20 用户定向："不只是模板，是 C++ 原理 + 布局原理"；
 L1 对齐与 `sizeof`/`alignof` → L2 EBO + [class.prop] + 拷贝/移动语义 → L3 虚继承 →
 L4 对象生命周期 → L5 可选 位域/union）→
-**§0.3 主线 M STL 还原与自举**（★ 同日第二次定向："还原 STL 主要数据结构，从它们实际出发理解 STL 编译器"；★ **不是从零写 STL** —— ministl 已有 5826 行但跑在宿主 clang 上，M 线是**让 minicc 编得过它**，验收标准是**双栖**；M0 运算符重载是硬门槛（`operator[]`/`=`/`()`/`*`/`->`/`++` 今日实测全拒收）→ M1 vector → M2 list → M3 iterator_traits（`traits<T*>` 偏特化探针已通）→ M4 allocator → M5 map/set/unordered_map → M6 可选）→
+**§0.3 主线 M STL 还原与自举**（★ 同日第二次定向："还原 STL 主要数据结构，从它们实际出发理解 STL 编译器"；★ **不是从零写 STL** —— ministl 已有 5826 行但跑在宿主 clang 上，M 线是**让 minicc 编得过它**，验收标准是**双栖**；M0 运算符重载是硬门槛（✅ 已完成 learn/87：成员 `[]`/`=`/`()`/`*`/前缀 `++`、非成员 `<`）→ M1 vector → M2 list → M3 iterator_traits（`traits<T*>` 偏特化探针已通）→ M4 allocator → M5 map/set/unordered_map → M6 可选）→
 §0.4 主线 K 模板线六项（别名模板特化的**非法程序拒收** / 偏特化模式的值位 /
 `template<auto V>` 偏特化 / 模板模板形参的形参包·默认实参·嵌套 /
 类外定义特化成员 / 函数模板显式 NTTP 实参）→ §0.5 降级区（语法面 17 条）→

@@ -500,6 +500,7 @@ void CodeGen::emitFunction(FuncDeclPtr func) {
     // 类值返回的隐藏缓冲指针先占 rdi，再排列 this 与显式参数。
     // 调用点与定义点检查同一返回 Type，保持传参约定一致。
     m_fnReturnsClassByValue = returnsClassByValue(func->returnType);
+    m_fnReturnsReference = func->returnType && func->returnType->isReference();
     m_sretPtrSlot = -1;
     m_sretValueSize = 0;
     if (m_fnReturnsClassByValue) {
@@ -1610,7 +1611,7 @@ void CodeGen::visit(VarDeclStmt& decl) {
 
     if (decl.initializer) {
         emitComment(std::format("var {} = ...", decl.name));
-        emitExpr(decl.initializer);
+        emitValueExpr(decl.initializer);
 
         // Upcast 指针调整：D* → B* 时需加偏移（多继承次基类）
         if (decl.declaredType && decl.declaredType->isPointer() &&
@@ -1756,6 +1757,20 @@ void CodeGen::emitAddressOf(const ExprPtr& expr) {
             emit(std::format("leaq {}(%rbp), %rax    # &{}（局部槽）", it->second, var->name));
             return;
         }
+        if (!m_currentClassName.empty() && m_currentClassType) {
+            auto thisIt = m_localVars.find("this");
+            int fieldOff = var->resolvedFieldOffset;
+            if (fieldOff < 0) {
+                auto f = m_currentClassType->classLayout.findField(var->name);
+                if (f) fieldOff = static_cast<int>(f->offset);
+            }
+            if (fieldOff >= 0 && thisIt != m_localVars.end()) {
+                emit(std::format("movq {}(%rbp), %rax    # 加载 this 指针", thisIt->second));
+                emit(std::format("leaq {}(%rax), %rax    # &this->{}（字段偏移 +{}）",
+                    fieldOff, var->name, fieldOff));
+                return;
+            }
+        }
         emit(std::format("leaq {}(%rip), %rax    # &{}（全局标签）",
             asmSymbol(var->name), var->name));
         return;
@@ -1783,6 +1798,38 @@ void CodeGen::emitAddressOf(const ExprPtr& expr) {
         }
         return;
     }
+    if (expr->kind == NodeKind::Index) {
+        auto idx = std::static_pointer_cast<IndexExpr>(expr);
+        if (idx->operatorCall) {
+            emitExpr(idx->operatorCall);   // T& operator[] 返回被引用对象的地址
+            return;
+        }
+        TypePtr objType = idx->object->resolvedType;
+        while (objType && (objType->isConst() || objType->isReference())) {
+            objType = objType->isConst() ? objType->stripConst() : objType->referencedType;
+        }
+        if (objType && (objType->isArray() || objType->isPointer())) {
+            TypePtr elemType = objType->isArray() ? objType->elementType : objType->pointeeType;
+            uint32_t elemSize = elemType ? elemType->sizeInBytes() : 8;
+            emitExpr(idx->object);
+            emit("pushq %rax                  # 暂存数组/指针基址");
+            emitExpr(idx->index);
+            emit("popq %rcx                   # 弹出基址到 rcx");
+            if (elemSize == 1) {
+                emit("leaq (%rcx, %rax, 1), %rax # 元素地址 = base + i * 1");
+            } else if (elemSize == 2) {
+                emit("leaq (%rcx, %rax, 2), %rax # 元素地址 = base + i * 2");
+            } else if (elemSize == 4) {
+                emit("leaq (%rcx, %rax, 4), %rax # 元素地址 = base + i * 4");
+            } else if (elemSize == 8) {
+                emit("leaq (%rcx, %rax, 8), %rax # 元素地址 = base + i * 8");
+            } else {
+                emit(std::format("imulq ${}, %rax               # i * elemSize", elemSize));
+                emit("addq %rcx, %rax                 # 元素地址 = base + 偏移");
+            }
+            return;
+        }
+    }
     if (expr->kind == NodeKind::Unary
         && std::static_pointer_cast<UnaryExpr>(expr)->op == UnaryOp::Deref) {
         emitExpr(std::static_pointer_cast<UnaryExpr>(expr)->operand);  // 指针值本身就是地址
@@ -1792,10 +1839,45 @@ void CodeGen::emitAddressOf(const ExprPtr& expr) {
     emitExpr(expr);
 }
 
+// 值语境下把引用返回值从地址加载成标量；类对象保持地址表示。
+void CodeGen::emitReferenceResultLoad(const TypePtr& type) {
+    if (!type || !type->isReference()) return;
+    TypePtr val = type->referencedType;
+    while (val && val->isConst()) val = val->stripConst();
+    if (!val || val->isClass() || val->isArray()) return;
+    uint32_t width = val->sizeInBytes();
+    if (width == 1) {
+        emit("movzbq (%rax), %rax        # 按 1 字节读取引用返回值");
+    } else if (width <= 4) {
+        emit("movl (%rax), %eax          # 按 4 字节读取引用返回值");
+    } else {
+        emit("movq (%rax), %rax          # 按 8 字节读取引用返回值");
+    }
+}
+
+// 值语境求表达式：函数调用/重载运算符返回引用时 rax 是地址，需按所指宽度加载；
+// 引用变量访问（VarExpr）已由 emitRefValue 完成间接加载，不能再重复解引用。
+void CodeGen::emitValueExpr(const ExprPtr& expr) {
+    emitExpr(expr);
+    if (!expr) return;
+    bool yieldsReferenceAddress = expr->kind == NodeKind::Call;
+    if (expr->kind == NodeKind::Binary) {
+        yieldsReferenceAddress = static_cast<bool>(
+            std::static_pointer_cast<BinaryExpr>(expr)->operatorCall);
+    } else if (expr->kind == NodeKind::Unary) {
+        yieldsReferenceAddress = static_cast<bool>(
+            std::static_pointer_cast<UnaryExpr>(expr)->operatorCall);
+    } else if (expr->kind == NodeKind::Index) {
+        yieldsReferenceAddress = static_cast<bool>(
+            std::static_pointer_cast<IndexExpr>(expr)->operatorCall);
+    }
+    if (yieldsReferenceAddress) emitReferenceResultLoad(expr->resolvedType);
+}
+
 // 发一个实参。passByRef 为真 ⇒ 传【地址】（引用绑定）；为假 ⇒ 传【值】。
 void CodeGen::emitArgument(const ExprPtr& arg, bool passByRef) {
     if (!passByRef) {
-        emitExpr(arg);
+        emitValueExpr(arg);
         return;
     }
     if (isAddressableExpr(arg)) {
@@ -1821,10 +1903,17 @@ void CodeGen::visit(AssignStmt& stmt) {
         bool rhsIsTemp = stmt.value->kind == NodeKind::Call
             && std::static_pointer_cast<CallExpr>(stmt.value)->isCtorCall;
         if (rhsIsTemp) m_suppressTempDtor++;
-        if (rhsIsTemp || stmt.value->kind == NodeKind::Member) {
+        TypePtr rhsType = stmt.value->resolvedType;
+        while (rhsType && (rhsType->isReference() || rhsType->isConst())) {
+            rhsType = rhsType->isReference() ? rhsType->referencedType : rhsType->stripConst();
+        }
+        bool rhsIsClass = rhsType && rhsType->isClass();
+        if (rhsIsClass && (rhsIsTemp || stmt.value->kind == NodeKind::Member)) {
             emitExpr(stmt.value);            // 临时对象 / 子对象：rax = 地址
-        } else {
+        } else if (rhsIsClass) {
             emitClassAddress(stmt.value);    // 同类 Var：取址
+        } else {
+            emitValueExpr(stmt.value);       // operator=(int) 等：传标量值
         }
         if (rhsIsTemp) m_suppressTempDtor--;
         emit("pushq %rax                  # 暂存源对象地址（求目标地址会踩 rax）");
@@ -1880,7 +1969,7 @@ void CodeGen::visit(AssignStmt& stmt) {
     }
 
     // 计算右值到 rax
-    emitExpr(stmt.value);
+    emitValueExpr(stmt.value);
 
     // 赋值目标有三态：① 下标 v[i]（糖化成 v.set(i,value) 调用）
     // ② 裸名（局部变量 / 裸字段 / 全局变量，按作用域优先级）
@@ -1913,6 +2002,25 @@ void CodeGen::visit(AssignStmt& stmt) {
         } break;
         case NodeKind::Index: {
             auto idx = std::static_pointer_cast<IndexExpr>(stmt.target);
+            if (idx->operatorCall) {
+                emitComment("subscript assign v[i] = ... via operator[]");
+                emit("pushq %rax                  # 暂存右值");
+                emitExpr(idx->operatorCall);   // rax = T&（被引用元素地址）
+                emit("movq %rax, %rcx                # 目标地址存入 rcx");
+                emit("popq %rax                    # 弹出右值回 rax");
+                TypePtr storeType = idx->resolvedType;
+                if (storeType && storeType->isReference()) storeType = storeType->referencedType;
+                while (storeType && storeType->isConst()) storeType = storeType->stripConst();
+                uint32_t width = storeType ? storeType->sizeInBytes() : 8;
+                if (width == 1) {
+                    emit("movb %al, (%rcx)             # 按 1 字节写入");
+                } else if (width <= 4) {
+                    emit("movl %eax, (%rcx)            # 按 4 字节写入");
+                } else {
+                    emit("movq %rax, (%rcx)            # 按 8 字节写入");
+                }
+                break;
+            }
             TypePtr objType = idx->object->resolvedType;
             if (objType && objType->isReference()) objType = objType->referencedType;
             bool isRaw = objType && (objType->isArray() || objType->isPointer());
@@ -2126,7 +2234,9 @@ void CodeGen::visit(AssignStmt& stmt) {
 void CodeGen::visit(ReturnStmt& stmt) {
     if (stmt.value) {
         emitComment("return expr");
-        if (m_fnReturnsClassByValue) {
+        if (m_fnReturnsReference) {
+            emitAddressOf(stmt.value);   // 引用返回：交出被引用对象地址
+        } else if (m_fnReturnsClassByValue) {
             //  sret：按值返回类对象 ⇒ 把对象表示【拷进调用者给的返回缓冲】，
             // 并按约定把缓冲地址留在 rax（Itanium 的 sret 返回值就是缓冲地址）。
             // 拷贝必须发生在【析构之前】—— 返回对象先落到缓冲，局部对象再死
@@ -2141,7 +2251,7 @@ void CodeGen::visit(ReturnStmt& stmt) {
             emit(std::format("movq {}(%rbp), %rax   # sret 约定：返回值 = 返回缓冲地址",
                 m_sretPtrSlot));
         } else {
-            emitExpr(stmt.value);
+            emitValueExpr(stmt.value);
             // 返回值已经在 rax 中
         }
     } else {
@@ -2201,7 +2311,7 @@ void CodeGen::visit(IfStmt& stmt) {
     std::string endLabel = newLabel("endif");
 
     emitComment("if condition");
-    emitExpr(stmt.condition);
+    emitValueExpr(stmt.condition);
     emit("testq %rax, %rax             # 条件值与自身按位与，设置 ZF 标志位");
     emit(std::format("je {}                     # 条件为假（ZF=1）跳转到 else/endif", stmt.elseBranch ? elseLabel : endLabel));
 
@@ -2228,7 +2338,7 @@ void CodeGen::visit(WhileStmt& stmt) {
 
     emit(std::format("{}:                        # while 循环开始标签", beginLabel));
     emitComment("while condition");
-    emitExpr(stmt.condition);
+    emitValueExpr(stmt.condition);
     emit("testq %rax, %rax             # 条件值与自身按位与，设置 ZF 标志位");
     emit(std::format("je {}                     # 条件为假（ZF=1）跳出循环", endLabel));
 
@@ -2257,7 +2367,7 @@ void CodeGen::visit(ForStmt& stmt) {
 
     emit(std::format("{}:                        # for 条件测试", condLabel));
     if (stmt.condition) {
-        emitExpr(stmt.condition);
+        emitValueExpr(stmt.condition);
         emit("testq %rax, %rax             # 条件值与自身按位与，设置 ZF 标志位");
         emit(std::format("je {}                     # 条件为假（ZF=1）跳出循环", endLabel));
     } else {
@@ -2289,7 +2399,7 @@ void CodeGen::visit(DoWhileStmt& stmt) {
     emitStmt(stmt.body);
 
     emit(std::format("{}:                        # do-while 条件测试（continue 落点）", condLabel));
-    emitExpr(stmt.condition);
+    emitValueExpr(stmt.condition);
     emit("testq %rax, %rax             # 条件值与自身按位与，设置 ZF 标志位");
     emit(std::format("jne {}                    # 条件为真回边继续循环", bodyLabel));
 
@@ -2329,7 +2439,7 @@ void CodeGen::visit(SwitchStmt& stmt) {
     }
 
     // ── 条件求值 → 栈顶暂存（比较链要反复取用）──
-    emitExpr(stmt.condition);
+    emitValueExpr(stmt.condition);
     emit("pushq %rax                # switch 条件值暂存栈顶");
 
     // ── 分发链：cmp-je 逐条比对 ──
@@ -2527,14 +2637,18 @@ void CodeGen::visit(VarExpr& expr) {
 // 二元运算需保留左操作数，避免右操作数求值覆盖 rax。
 // 比较产生布尔值；短路逻辑由专用分支保证右操作数按需求值。
 void CodeGen::visit(BinaryExpr& expr) {
+    if (expr.operatorCall) {
+        emitExpr(expr.operatorCall);   // 值加载由值语境调用点统一负责
+        return;
+    }
     emitComment("binary expr");
 
     // 左操作数 → rax → 压栈
-    emitExpr(expr.left);
+    emitValueExpr(expr.left);
     emit("pushq %rax                  # 左操作数压栈暂存（求右值会覆盖 rax）");
 
     // 右操作数 → rax → rcx
-    emitExpr(expr.right);
+    emitValueExpr(expr.right);
     emit("movq %rax, %rcx             # 右操作数从 rax 转移到 rcx");
 
     // 恢复左操作数到 rax
@@ -2628,7 +2742,7 @@ void CodeGen::visit(ConditionalExpr& expr) {
     std::string endLabel  = newLabel("cond_end");
 
     emitComment("?: condition");
-    emitExpr(expr.condition);
+    emitValueExpr(expr.condition);
     emit("testq %rax, %rax             # 条件值与自身按位与，设置 ZF 标志位");
     emit(std::format("je {}                     # 假 ⇒ 走 else 支（then 支不求值）", elseLabel));
 
@@ -2648,6 +2762,10 @@ void CodeGen::visit(ConditionalExpr& expr) {
 // demo: -x → <加载 x 进 rax>; negq %rax
 //       !x → <加载 x 进 rax>; testq %rax, %rax; sete %al; movzbq %al, %rax
 void CodeGen::visit(UnaryExpr& expr) {
+    if (expr.operatorCall) {
+        emitExpr(expr.operatorCall);   // 值加载由值语境调用点统一负责
+        return;
+    }
     // `&x` 求地址而非加载值，不能先按普通表达式读取 x。
     // 当前入口仅支持已实现的可寻址形态，其余明确诊断。
     // 参考：clang/lib/CodeGen/CGExpr.cpp 的左值地址生成。
@@ -2689,7 +2807,7 @@ void CodeGen::visit(UnaryExpr& expr) {
         return;
     }
 
-    emitExpr(expr.operand);
+    emitValueExpr(expr.operand);
 
     switch (expr.op) {
         case UnaryOp::Neg:
@@ -2708,6 +2826,10 @@ void CodeGen::visit(UnaryExpr& expr) {
             // 同上：解引用也已提前 return（它要的是地址而非值），此处不可达
             throw std::runtime_error(
                 "[CodeGen Error] UnaryOp::Deref should be handled before emitExpr");
+        case UnaryOp::PreInc:
+            throw std::runtime_error(std::format(
+                "[CodeGen Error] prefix ++ is only supported on class types with "
+                "operator++ (line {})", expr.location.line));
     }
 }
 
@@ -3127,6 +3249,10 @@ void CodeGen::visit(MemberExpr& expr) {
 
 // 容器 `v[i]` 读操作调用 at(i)；原生数组使用元素大小计算地址。
 void CodeGen::visit(IndexExpr& expr) {
+    if (expr.operatorCall) {
+        emitExpr(expr.operatorCall);   // T& operator[] 返回地址，值加载由调用点负责
+        return;
+    }
     TypePtr objType = expr.object->resolvedType;
     if (objType && objType->isReference()) objType = objType->referencedType;
     bool isRaw = objType && (objType->isArray() || objType->isPointer());

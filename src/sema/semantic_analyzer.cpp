@@ -1489,6 +1489,270 @@ static FuncDeclPtr pickBestByArgs(const std::vector<FuncDeclPtr>& candidates,
     return nullptr;
 }
 
+// ── 运算符重载（[over.oper]）───────────────────────────────────────────────
+// 定位：把 `a @ b` / `@a` / `a[i]` / `a(args)` / `a = b` 解析到用户声明或非成员的
+//       operator@，并回填合成调用节点。
+// 锚点：clang 在 Sema::BuildOverloadedBinOp / SemaOverload.cpp:AddOperatorCandidates
+//       构造 CXXOperatorCallExpr；本项目复用 CallExpr 发射通道，不新增节点种类。
+// 动机：运算符的名字空间独立于普通函数，成员候选（显式实参不含隐式对象）与非成员
+//       候选（含全部操作数）必须进同一个可行性与优劣裁决；任一操作数为类类型而
+//       无可行候选时不能静默落回内置算术。
+// demo：Vec v; v[1] = 25 ⇒ 成员 Vec::operator[](1 args) → int&
+//       S a, b; a < b ⇒ 非成员 operator_lt(2 args) → bool
+static TypePtr stripRefConstForOperator(TypePtr t) {
+    while (t && (t->isReference() || t->isConst())) {
+        t = t->isReference() ? t->referencedType : t->stripConst();
+    }
+    return t;
+}
+
+static TypePtr bareClassForOperator(const TypePtr& t) {
+    TypePtr bare = stripRefConstForOperator(t);
+    return (bare && bare->isClass()) ? bare : nullptr;
+}
+
+static bool isLValueOperand(const ExprPtr& expr) {
+    if (!expr) return false;
+    if (expr->resolvedType && expr->resolvedType->isLValueReference()) return true;
+    switch (expr->kind) {
+        case NodeKind::Var:
+        case NodeKind::Member:
+        case NodeKind::Index:
+        case NodeKind::StringLiteral:
+            return true;
+        case NodeKind::Unary:
+            return std::static_pointer_cast<UnaryExpr>(expr)->op == UnaryOp::Deref;
+        default:
+            return false;
+    }
+}
+
+static const char* binaryOperatorName(BinaryOp op) {
+    switch (op) {
+        case BinaryOp::Add: return "operator+";
+        case BinaryOp::Sub: return "operator-";
+        case BinaryOp::Mul: return "operator*";
+        case BinaryOp::Div: return "operator/";
+        case BinaryOp::Mod: return "operator%";
+        case BinaryOp::Eq:  return "operator==";
+        case BinaryOp::Neq: return "operator!=";
+        case BinaryOp::Lt:  return "operator<";
+        case BinaryOp::Gt:  return "operator>";
+        case BinaryOp::Le:  return "operator<=";
+        case BinaryOp::Ge:  return "operator>=";
+        case BinaryOp::And: return "operator&&";
+        case BinaryOp::Or:  return "operator||";
+    }
+    return "";
+}
+
+static const char* unaryOperatorName(UnaryOp op) {
+    switch (op) {
+        case UnaryOp::Neg:    return "operator-";
+        case UnaryOp::Not:    return "operator!";
+        case UnaryOp::Deref:  return "operator*";
+        case UnaryOp::Addr:   return "operator&";
+        case UnaryOp::PreInc: return "operator++";
+    }
+    return "";
+}
+
+static std::string operatorSafeName(const std::string& methodName);
+
+std::vector<SemanticAnalyzer::OperatorCandidate>
+SemanticAnalyzer::collectMemberOperatorCandidates(
+    const std::string& objectClass, const std::string& opName,
+    size_t arity, const std::vector<TypePtr>& argTypes,
+    const std::vector<bool>& argIsLValue) const {
+    std::vector<OperatorCandidate> out;
+    std::vector<std::string> queue = {objectClass};
+    std::set<std::string> visited;
+    while (!queue.empty()) {
+        std::string cls = queue.back();
+        queue.pop_back();
+        if (!visited.insert(cls).second) continue;
+        auto it = m_classDecls.find(cls);
+        if (it == m_classDecls.end()) continue;
+        bool declaredHere = false;
+        for (auto& m : it->second->methods) {
+            if (!m || m->name != opName) continue;
+            declaredHere = true;
+            if (m->isStatic || m->isDefaulted) continue;
+            if (arity >= 0 && m->parameters.size() != arity) continue;
+            OperatorCandidate c;
+            c.decl = m;
+            c.isMember = true;
+            c.memberClass = cls;
+            c.argTypes = argTypes;
+            c.argIsLValue = argIsLValue;
+            out.push_back(std::move(c));
+        }
+        // [class.member.lookup]：派生类同名成员隐藏基类同名成员。
+        if (declaredHere) break;
+        for (auto& bn : it->second->baseClassNames)
+            queue.insert(queue.begin(), bn);
+    }
+    return out;
+}
+
+std::vector<SemanticAnalyzer::OperatorCandidate>
+SemanticAnalyzer::collectFreeOperatorCandidates(
+    const std::string& opName, const std::vector<TypePtr>& argTypes,
+    const std::vector<bool>& argIsLValue) const {
+    std::vector<OperatorCandidate> out;
+    for (auto& f : m_functions) {
+        if (!f || !f->ownerClassName.empty() || f->isDefaulted) continue;
+        if (f->name != opName) continue;
+        // 模板实例产物的 mangledName 已不是裸运算符名 ⇒ 不混进非模板候选集。
+        if (f->mangledName != operatorSafeName(f->name)) continue;
+        if (f->parameters.size() != argTypes.size()) continue;
+        OperatorCandidate c;
+        c.decl = f;
+        c.isMember = false;
+        c.argTypes = argTypes;
+        c.argIsLValue = argIsLValue;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+bool SemanticAnalyzer::classDeclaresMethodInHierarchy(
+    const std::string& className, const std::string& methodName) const {
+    std::vector<std::string> queue = {className};
+    std::set<std::string> visited;
+    while (!queue.empty()) {
+        std::string cur = queue.back();
+        queue.pop_back();
+        if (!visited.insert(cur).second) continue;
+        auto it = m_classDecls.find(cur);
+        if (it == m_classDecls.end()) continue;
+        for (auto& m : it->second->methods) {
+            if (m && m->name == methodName) return true;
+        }
+        for (auto& bn : it->second->baseClassNames)
+            queue.insert(queue.begin(), bn);
+    }
+    return false;
+}
+
+bool SemanticAnalyzer::selectOperatorCandidate(
+    const std::string& opName,
+    const std::vector<OperatorCandidate>& candidates,
+    const std::vector<TypePtr>& operandTypes,
+    const SourceLocation& loc,
+    OperatorCandidate& out) {
+    if (candidates.empty()) return false;
+    int bestRank = 999;
+    std::vector<const OperatorCandidate*> best;
+    for (auto& c : candidates) {
+        if (!c.decl || c.decl->parameters.size() != c.argTypes.size()) continue;
+        bool viable = true;
+        bool exact = true;
+        for (size_t i = 0; i < c.decl->parameters.size(); ++i) {
+            TypePtr pt = c.decl->parameters[i].type;
+            TypePtr at = c.argTypes[i];
+            if (i < c.argIsLValue.size()
+                && !referenceBindsValueCategory(pt, c.argIsLValue[i], nullptr)) {
+                viable = false;
+                break;
+            }
+            TypePtr p = stripRefConstForOperator(pt);
+            TypePtr a = stripRefConstForOperator(at);
+            if (!p || !a || !p->equals(a)) exact = false;
+            if (!typeCompatible(pt, at)) { viable = false; break; }
+        }
+        if (!viable) continue;
+        int rank = exact ? 0 : 1;
+        if (rank < bestRank) {
+            bestRank = rank;
+            best.clear();
+            best.push_back(&c);
+        } else if (rank == bestRank) {
+            bool duplicate = false;
+            for (auto* b : best) {
+                if (b->decl.get() == c.decl.get()) { duplicate = true; break; }
+            }
+            if (!duplicate) best.push_back(&c);
+        }
+    }
+    if (best.empty()) return false;
+    if (best.size() > 1) {
+        std::string ops;
+        for (size_t i = 0; i < operandTypes.size(); ++i) {
+            if (i > 0) ops += (i + 1 == operandTypes.size()) ? " and " : ", ";
+            ops += "'" + (operandTypes[i] ? operandTypes[i]->toString() : "?") + "'";
+        }
+        std::string display = opName.rfind("operator", 0) == 0
+                            ? opName.substr(8) : opName;
+        error(std::format("use of overloaded operator '{}' is ambiguous "
+                          "(with operand types {})", display, ops), loc);
+    }
+    out = *best.front();
+    if (out.isMember) {
+        std::string declClass = out.decl->ownerClassName.empty()
+                              ? out.memberClass : out.decl->ownerClassName;
+        checkMemberAccess(declClass, out.decl->access, opName, loc);
+    }
+    std::cout << std::format("  [oper] ★ {} {}{}({} args) → {}    [运算符重载决议]\n",
+        out.isMember ? "成员" : "非成员",
+        out.isMember
+            ? (out.decl->ownerClassName.empty() ? out.memberClass
+                                                : out.decl->ownerClassName) + "::"
+            : "",
+        opName, out.argTypes.size(),
+        out.decl->returnType ? out.decl->returnType->toString() : "?");
+    return true;
+}
+
+ExprPtr SemanticAnalyzer::buildOperatorCall(const OperatorCandidate& cand,
+                                            const ExprPtr& objectExpr,
+                                            const std::vector<ExprPtr>& args,
+                                            const SourceLocation& loc) {
+    ExprPtr callee;
+    if (cand.isMember) {
+        auto mem = std::make_shared<MemberExpr>(objectExpr, cand.decl->name, false);
+        mem->isMethodCall = true;
+        mem->callArity = static_cast<int>(args.size());
+        mem->resolvedCalleeSymbol = cand.decl->mangledName;
+        mem->location = loc;
+        callee = mem;
+    } else {
+        auto v = std::make_shared<VarExpr>(cand.decl->mangledName);
+        v->location = loc;
+        callee = v;
+    }
+    auto call = std::make_shared<CallExpr>(callee, args);
+    call->location = loc;
+    call->resolvedType = cand.decl->returnType;
+    return call;
+}
+
+FuncDeclPtr SemanticAnalyzer::findUserAssignOperator(
+    const std::string& className, TypePtr valueType) const {
+    std::vector<FuncDeclPtr> candidates;
+    std::vector<std::string> queue = {className};
+    std::set<std::string> visited;
+    while (!queue.empty()) {
+        std::string cur = queue.back();
+        queue.pop_back();
+        if (!visited.insert(cur).second) continue;
+        auto it = m_classDecls.find(cur);
+        if (it == m_classDecls.end()) continue;
+        bool declaredHere = false;
+        for (auto& m : it->second->methods) {
+            if (!m || m->name != "operator=" || m->isDefaulted) continue;
+            declaredHere = true;
+            if (m->parameters.size() == 1) candidates.push_back(m);
+        }
+        if (declaredHere) break;
+        for (auto& bn : it->second->baseClassNames)
+            queue.insert(queue.begin(), bn);
+    }
+    if (candidates.empty()) return nullptr;
+    return pickBestByArgs(candidates, {valueType},
+                          std::format("operator= {}", className));
+}
+
 SemanticAnalyzer::SemanticAnalyzer() {
     // 把自己挂成实例化引擎的三个求值器（decltype / 成员类型 / 别名模板）。
     // 这是"依赖倒置"的落地点：TemplateInstantiator 需要求值能力，但求值住在 Sema 里，
@@ -2084,13 +2348,49 @@ static std::string vtableSlotName(const std::string& methodName) {
     return methodName.starts_with("~") ? "dtor" : methodName;
 }
 
+// [over.oper]：运算符名进汇编符号前必须映射成唯一标识，否则 asmSymbol 会把
+// `operator+` / `operator<` 都净化成 `operator_` 导致重定义。`operator=` 保持
+// 既有拼写，避免既有特殊成员日志与基线发生无意漂移。
+static std::string operatorSafeName(const std::string& methodName) {
+    if (!methodName.starts_with("operator") || methodName == "operator=") {
+        return methodName;
+    }
+    static const std::pair<const char*, const char*> table[] = {
+        {"operator[]", "operator_subscript"},
+        {"operator()", "operator_call"},
+        {"operator++", "operator_inc"},
+        {"operator+", "operator_plus"},
+        {"operator-", "operator_minus"},
+        {"operator*", "operator_star"},
+        {"operator/", "operator_slash"},
+        {"operator%", "operator_percent"},
+        {"operator&", "operator_amp"},
+        {"operator|", "operator_pipe"},
+        {"operator^", "operator_caret"},
+        {"operator~", "operator_tilde"},
+        {"operator!", "operator_not"},
+        {"operator==", "operator_eq"},
+        {"operator!=", "operator_ne"},
+        {"operator<", "operator_lt"},
+        {"operator>", "operator_gt"},
+        {"operator<=", "operator_le"},
+        {"operator>=", "operator_ge"},
+        {"operator&&", "operator_and"},
+        {"operator||", "operator_or"},
+    };
+    for (auto& [spelling, safe] : table) {
+        if (methodName == spelling) return safe;
+    }
+    return methodName;
+}
+
 static std::string memberMethodSymbolName(const std::string& owner,
                                           const std::string& methodName,
                                           const std::vector<Parameter>& params,
                                           size_t earlierSameNameCount,
                                           bool needsTypeDisambiguation) {
     if (methodName.starts_with("~")) return owner + "_dtor";
-    std::string sym = owner + "_" + methodName;
+    std::string sym = owner + "_" + operatorSafeName(methodName);
     if (earlierSameNameCount > 0 || !params.empty()) {
         sym += "_" + std::to_string(params.size());
     }
@@ -2207,6 +2507,22 @@ void SemanticAnalyzer::synthesizeSpecialMembers(ClassDeclPtr decl) {
             decl->name, isRval ? "::" + ownName + "(" + ownName + "&&)" : "::" + ownName
                 + "(const " + ownName + "&)",
             isRval ? "移动" : "拷贝", isRval ? "5" : "1");
+    }
+
+    // ①' 用户手写的 self operator= 同样打标：不标记会再合成同签名的拷贝/移动赋值
+    //    （二义 + 符号撞车）；标记后 isTriviallyCopyable 据此判"不可平凡复制"。
+    for (auto& m : decl->methods) {
+        if (!m || m->kind == NodeKind::Constructor) continue;
+        if (m->name != "operator=" || m->parameters.size() != 1
+            || m->specialKind != SpecialMemberKind::None) continue;
+        bool isRval = false;
+        std::string baseName;
+        if (!isSelfRefParam(m->parameters[0].type, decl->name, isRval, baseName)) continue;
+        m->specialKind = isRval ? SpecialMemberKind::MoveAssign
+                               : SpecialMemberKind::CopyAssign;
+        std::cout << std::format(
+            "  [special] ★ {}::operator= 是用户声明的{}赋值（[class.copy.assign]）\n",
+            decl->name, isRval ? "移动" : "拷贝");
     }
 
     // ② 补缺：四个里没有的合成出来。
@@ -3290,7 +3606,7 @@ void SemanticAnalyzer::registerFunction(FuncDeclPtr decl) {
 
     // 设置 mangled name
     if (decl->ownerClassName.empty()) {
-        decl->mangledName = decl->name;
+        decl->mangledName = operatorSafeName(decl->name);
     } else {
         // 构造函数/方法重载：同名多个时追加参数个数区分（当前方法已 push_back 进
         // m_functions，所以扫到的都是"先注册的" ⇒ 与 vtable 条目点的计数口径一致）。
@@ -4270,6 +4586,37 @@ void SemanticAnalyzer::visit(AssignStmt& stmt) {
         targetType ? targetType->toString() : "?",
         valueType ? valueType->toString() : "?");
 
+    // [expr.ass]/1：重载运算符返回的必须是可写左值引用才能作为赋值目标。
+    // 锚点：clang Sema::CheckAssignmentOperands ⇒ "expression is not assignable"。
+    if (stmt.target && stmt.target->kind == NodeKind::Index) {
+        auto idx = std::static_pointer_cast<IndexExpr>(stmt.target);
+        if (idx->operatorCall
+            && (!idx->resolvedType || !idx->resolvedType->isLValueReference())) {
+            error("expression is not assignable", stmt.target->location);
+        }
+    } else if (stmt.target && stmt.target->kind == NodeKind::Unary) {
+        auto un = std::static_pointer_cast<UnaryExpr>(stmt.target);
+        if (un->operatorCall
+            && (!un->resolvedType || !un->resolvedType->isLValueReference())) {
+            error("expression is not assignable", stmt.target->location);
+        }
+    }
+
+    // [over.ass]：用户声明的 operator= 优先于隐式逐成员复制与合成赋值。
+    if (targetType && targetType->isClass()) {
+        TypePtr cls = normalizeObjectType(targetType, false);
+        if (cls && cls->isClass()) {
+            if (auto op = findUserAssignOperator(cls->name, valueType)) {
+                stmt.assignSymbol = op->mangledName;
+                stmt.assignClassType = cls;
+                std::cout << std::format(
+                    "  [assign] ★ {} 用户声明 operator= ⇒ 调用重载 {}\n",
+                    cls->name, op->mangledName);
+                return;
+            }
+        }
+    }
+
     // 同类对象赋值按平凡性分流（[class.prop] + [class.copy.assign]）：
     //  平凡 ⇒ CodeGen 按布局逐字节复制（等价于平凡赋值运算符，零漂移）；
     //  不平凡 ⇒ 发真实调用 operator=(const T&) / operator=(T&&)。
@@ -4653,6 +5000,73 @@ TypePtr SemanticAnalyzer::inferVar(VarExpr& expr) {
     }
 }
 
+// [over.oper]：运算符的重载决议适配器 —— 把原运算节点的操作数交给统一候选机制，
+// 命中后回填 operatorCall，未命中且涉及类类型时给出诊断。
+// 锚点：clang BuildOverloadedBinOp / BuildUnaryOp（SemaExpr.cpp）。
+// 动机：成员候选（隐式对象不进显式实参表）与非成员候选必须进同一裁决；
+//       旧版"先到先得"不比较精确匹配，重载并存时会选错。
+// demo：Vec v; v[1] ⇒ 成员 Vec::operator[] → int&
+bool SemanticAnalyzer::resolveBinaryOperatorOverload(BinaryExpr& expr,
+                                                     TypePtr leftType,
+                                                     TypePtr rightType) {
+    const char* opName = binaryOperatorName(expr.op);
+    if (!opName || !leftType || !rightType) return false;
+    TypePtr leftObj = bareClassForOperator(leftType);
+    TypePtr rightObj = bareClassForOperator(rightType);
+    if (!leftObj && !rightObj) return false;
+
+    std::vector<bool> lv = {isLValueOperand(expr.right)};
+    auto memberCands = leftObj
+        ? collectMemberOperatorCandidates(leftObj->name, opName, 1,
+                                          {rightType}, lv)
+        : std::vector<OperatorCandidate>{};
+    auto freeCands = collectFreeOperatorCandidates(
+        opName, {leftType, rightType},
+        {isLValueOperand(expr.left), isLValueOperand(expr.right)});
+
+    std::vector<OperatorCandidate> all = memberCands;
+    all.insert(all.end(), freeCands.begin(), freeCands.end());
+
+    OperatorCandidate best;
+    if (selectOperatorCandidate(opName, all, {leftType, rightType},
+                                expr.location, best)) {
+        expr.operatorCall = best.isMember
+            ? buildOperatorCall(best, expr.left, {expr.right}, expr.location)
+            : buildOperatorCall(best, nullptr, {expr.left, expr.right}, expr.location);
+        return true;
+    }
+    error(std::format("invalid operands to binary expression ('{}' and '{}')",
+                      leftType->toString(), rightType->toString()),
+          expr.location);
+    return false;
+}
+
+bool SemanticAnalyzer::resolveUnaryOperatorOverload(UnaryExpr& expr,
+                                                    TypePtr operandType) {
+    const char* opName = unaryOperatorName(expr.op);
+    if (!opName || !operandType) return false;
+    TypePtr obj = bareClassForOperator(operandType);
+    if (!obj) return false;
+
+    auto memberCands = collectMemberOperatorCandidates(
+        obj->name, opName, 0, {}, {});
+    auto freeCands = collectFreeOperatorCandidates(
+        opName, {operandType}, {isLValueOperand(expr.operand)});
+    std::vector<OperatorCandidate> all = memberCands;
+    all.insert(all.end(), freeCands.begin(), freeCands.end());
+
+    OperatorCandidate best;
+    if (selectOperatorCandidate(opName, all, {operandType}, expr.location, best)) {
+        expr.operatorCall = best.isMember
+            ? buildOperatorCall(best, expr.operand, {}, expr.location)
+            : buildOperatorCall(best, nullptr, {expr.operand}, expr.location);
+        return true;
+    }
+    // 没有可行重载 ⇒ 交回内建规则：`&obj` 对类对象仍合法，`*obj` 保留原
+    // "Indirection requires pointer operand" 诊断，不抢占既有行为。
+    return false;
+}
+
 // [expr.arith.conv]：比较与逻辑运算得到 bool，算术运算按教学版数值兼容规则合并类型。
 // 操作数类型检查与结果类型推导在此统一处理。
 TypePtr SemanticAnalyzer::inferBinary(BinaryExpr& expr) {
@@ -4663,6 +5077,11 @@ TypePtr SemanticAnalyzer::inferBinary(BinaryExpr& expr) {
     std::cout << std::format("{}[infer] BinaryExpr(op) right:\n", inferIndent());
     TypePtr rightType = inferType(expr.right);
     m_inferDepth--;
+
+    // [over.binary]：类操作数优先查找运算符重载，命中后不再走内建算术规则。
+    if (resolveBinaryOperatorOverload(expr, leftType, rightType)) {
+        return expr.operatorCall ? expr.operatorCall->resolvedType : nullptr;
+    }
 
     // 比较运算符返回 bool
     if (expr.op == BinaryOp::Eq || expr.op == BinaryOp::Neq
@@ -4712,6 +5131,11 @@ TypePtr SemanticAnalyzer::inferUnary(UnaryExpr& expr) {
     m_inferDepth++;
     TypePtr operandType = inferType(expr.operand);
     m_inferDepth--;
+
+    // [over.unary]：类对象的单目运算先找运算符重载。
+    if (resolveUnaryOperatorOverload(expr, operandType)) {
+        return expr.operatorCall ? expr.operatorCall->resolvedType : nullptr;
+    }
 
     if (expr.op == UnaryOp::Not) {
         std::cout << std::format("{}[infer] !{} → bool\n",
@@ -4770,6 +5194,40 @@ TypePtr SemanticAnalyzer::inferUnary(UnaryExpr& expr) {
 // 选中的声明同时决定返回类型和调用符号，避免两者取自不同候选。
 // 参考：clang/lib/Sema/SemaOverload.cpp。
 TypePtr SemanticAnalyzer::inferCall(CallExpr& expr) {
+    // [over.call]：`obj(args)` 在 obj 是类对象时改写为 obj.operator()(args)，
+    // 之后复用成员方法调用决议。
+    if (expr.callee && expr.callee->kind == NodeKind::Var) {
+        auto calleeObj = std::static_pointer_cast<VarExpr>(expr.callee);
+        TypePtr objType;
+        if (Symbol* sym = m_symbolTable.lookup(calleeObj->name)) {
+            if (sym->kind == SymbolKind::Variable || sym->kind == SymbolKind::Parameter
+                || sym->kind == SymbolKind::ClassField) {
+                objType = sym->type;
+            }
+        }
+        if (!objType && !m_currentClassName.empty()) {
+            auto classIt = m_classTypes.find(m_currentClassName);
+            if (classIt != m_classTypes.end()) {
+                if (auto field = classIt->second->classLayout.findField(calleeObj->name)) {
+                    objType = field->type;
+                }
+            }
+        }
+        TypePtr objClass = normalizeObjectType(objType, false);
+        if (objClass && objClass->isClass()) {
+            // [over.call]/1：类对象调用先改写为 obj.operator()(args)；类没有 operator()
+            // 时不能按普通函数名继续查找（会误报 Undefined function / 类型错位）。
+            if (!classDeclaresMethodInHierarchy(objClass->name, "operator()")) {
+                error(std::format("type '{}' does not provide a call operator",
+                                  objClass->name), expr.location);
+            }
+            auto mem = std::make_shared<MemberExpr>(expr.callee, "operator()", false);
+            mem->location = expr.callee->location;
+            mem->isMethodCall = true;
+            expr.callee = mem;
+        }
+    }
+
     // ── 确定 callee 名字与形态 ──
     std::string funcName;
     std::shared_ptr<VarExpr> calleeVar;
@@ -6486,6 +6944,11 @@ TypePtr SemanticAnalyzer::inferMember(MemberExpr& expr) {
         }
     }
 
+    // [over.call]：类提供了 operator() 但没有与实参个数匹配的候选。
+    if (expr.isMethodCall && expr.memberName == "operator()") {
+        error(std::format("no matching function for call to object of type '{}'",
+                          actualType->name), expr.location);
+    }
     error(std::format("No member '{}' in class '{}'",
         expr.memberName, actualType->name), expr.location);
 }
@@ -6532,6 +6995,36 @@ TypePtr SemanticAnalyzer::inferIndex(IndexExpr& expr) {
     if (!actualType || !actualType->isClass()) {
         error(std::format("Cannot apply subscript to non-class type '{}'",
             actualType ? actualType->toString() : "?"), expr.location);
+    }
+
+    // [over.sub]：优先使用用户声明的成员 operator[]，没有才回落 at()/set() 约定。
+    // 锚点：clang Sema::CreateOverloadedArraySubscriptExpr / BuildOverloadedBinOp。
+    // 动机：下标可被重载为成员运算符，且返回引用时 `v[i] = x` 必须写回原对象；
+    //       只有类里声明了 operator[] 才走这里，否则保持 at()/set() 教学约定零漂移。
+    // demo：Vec v; v[1] = 25 ⇒ 成员 Vec::operator[](1 args) → int&
+    if (classDeclaresMethodInHierarchy(actualType->name, "operator[]")) {
+        m_inferDepth++;
+        TypePtr idxType = inferType(expr.index);
+        m_inferDepth--;
+        auto cands = collectMemberOperatorCandidates(
+            actualType->name, "operator[]", 1, {idxType},
+            {isLValueOperand(expr.index)});
+        OperatorCandidate best;
+        if (!selectOperatorCandidate("operator[]", cands, {idxType},
+                                     expr.location, best)) {
+            error(std::format(
+                "no matching function for call to object of type '{}' "
+                "(operator[] argument '{}')", actualType->name,
+                idxType ? idxType->toString() : "?"), expr.location);
+        }
+        expr.operatorCall = buildOperatorCall(
+            best, expr.object, {expr.index}, expr.location);
+        std::cout << std::format(
+            "{}[index] {}[{}] → {}    (operator[] 重载)\n",
+            inferIndent(), actualType->name,
+            idxType ? idxType->toString() : "?",
+            best.decl->returnType ? best.decl->returnType->toString() : "?");
+        return best.decl->returnType;
     }
 
     // 查约定方法 at()：必须存在且恰好接收 1 个形参

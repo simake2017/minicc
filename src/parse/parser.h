@@ -230,6 +230,9 @@ private:
     bool               looksLikeDeductionGuide() const;
     DeductionGuideDeclPtr parseDeductionGuide();
     GlobalVarDeclPtr   parseGlobalVarDecl();
+    // `operator` + 可重载运算符记号 → 规范化名字（operator+ / operator[] / operator()）。
+    std::string        parseOperatorName();
+
     FuncDeclPtr        parseFunctionDecl(bool isVirtual = false,
                                          const std::string& ownerClass = "");
     FuncDeclPtr        parseMethodDecl(const std::string& ownerClass,

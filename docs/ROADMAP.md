@@ -52,7 +52,7 @@
 
 ★ **2026-11-20 定向**：学习目标从"模板机制"扩到"**C++ 原理 + 布局原理**" ⇒
 模板线（§0.4 主线 K）降为收尾，新增 **§0.2 主线 L（对象模型与布局，四批 + 1 可选）**。
-执行序：**§0.1 批 0（缺陷收口，B50 段错误最先）→ §0.2 主线 L（L1→L4）∩ §0.3 主线 M（M0→M5，M0 运算符重载是硬门槛）→ §0.4 主线 K（K-2/K-3 优先）**。
+执行序：**§0.1 批 0（缺陷收口，B50 段错误最先）→ §0.2 主线 L（L1→L4）∩ §0.3 主线 M（M0 ✅ learn/87 → M1→M5，M0 运算符重载已完成）→ §0.4 主线 K（K-2/K-3 优先）**。
 ★ **2026-11-20 第二次定向**：学习目标再扩一项 —— **还原 STL 主要数据结构、让 minicc 编得过 ministl**（见 §0.3 主线 M）。L 与 M 是两面：L 讲"布局的规则"，M 看"规则在真实代码里长什么样"。
 ★ 判据不变：**静默**类缺陷永远排特性前面；"能对拍 clang"优先于"功能更多"。
 
@@ -157,11 +157,11 @@ algorithm / ranges / iterator / memory / type_traits / utility / function），
 
 | 能力 | 探针 | clang | minicc | 对 STL 的影响 |
 |---|---|---|---|---|
-| 成员 `operator[]` | `int& operator[](int)` | 7 | ❌ 解析拒收 | ★ **容器接口本身**（vector/map/unordered_map） |
-| 成员 `operator=` | `S& operator=(const S&)` | 5 | ❌ 解析拒收 | 每个容器都要 |
-| 成员 `operator()` | 仿函数 / 比较器 | 4 | ❌ 解析拒收 | ★ 排序策略、`hash`、`function` |
-| 迭代器 `operator*` / `++` | `It& operator++()` | — | ❌ 解析拒收 | ★ list/map 迭代器（vector 可用裸指针绕开） |
-| 非成员 `operator<` | `bool operator<(const S&, const S&)` | 5 | ❌ 解析拒收 | 有序容器比较 |
+| 成员 `operator[]` | `int& operator[](int)` | 7 | ✅ **7（M0 已通）** | ★ **容器接口本身**（vector/map/unordered_map） |
+| 成员 `operator=` | `S& operator=(const S&)` | 5 | ✅ **5（M0 已通）** | 每个容器都要 |
+| 成员 `operator()` | 仿函数 / 比较器 | 4 | ✅ **4（M0 已通）** | ★ 排序策略、`hash`、`function` |
+| 迭代器 `operator*` / `++` | `It& operator++()` | — | ✅ **M0 已通** | ★ list/map 迭代器（vector 可用裸指针绕开） |
+| 非成员 `operator<` | `bool operator<(const S&, const S&)` | 5 | ✅ **5（M0 已通）** | 有序容器比较 |
 | `noexcept` | `void set(...) noexcept` | 3 | ❌ 解析拒收 | 库的标准签名到处有（纯语法糖，可忽略） |
 | C 风格 / `static_cast` | `(int)d`、`static_cast<double>(i)` | 3 | ❌ 解析拒收 | 分配器、哈希、大小计算到处用 |
 | 浮点字面量 | `double d = 1.5;` | 0 | ❌ 词法把 `.5` 当成员访问 | hash/浮点用例 |
@@ -175,7 +175,7 @@ algorithm / ranges / iterator / memory / type_traits / utility / function），
 
 | 批 | 要回答的问题 | 依赖 | 验收（与 clang 对拍） |
 |---|---|---|---|
-| **M0** | 运算符重载到底该在 AST 的哪里落地？（成员/非成员、重写集、`operator[]` 的引用返回） | 无（★ 但**卡着整条线**，故排第一） | 上面 6 条运算符探针全通；`vector` 的对外接口能过 minicc 解析 |
+| **M0** ✅ | 运算符重载到底该在 AST 的哪里落地？（成员/非成员、重写集、`operator[]` 的引用返回） | 无（★ 但**卡着整条线**，故排第一） | ✅ **已完成 2026-12-25**：上面 6 条运算符探针全通（`[]`/`=`/`()`/`*`/前缀 `++`/非成员 `<`，rc 25/6/7/6/5 双对拍 clang）；`vector` 对外接口能过 minicc 解析。实现保留运算 AST + Sema 回填 `operatorCall`；单测 11 例、集成正例 71 + 错误用例 72~74、突变 3/3 两侧全红、ctest 631/631、集成 226 份零漂移；文档 docs/learn/87 |
 | **M1** | 三指针布局为什么是 24 字节？扩容为什么是倍增而不是 +1？迭代器为什么可以是裸指针？ | L1（尺寸/对齐）、M0 | `sizeof(vector<int>)==24`、`size/capacity` 序列与 clang 版逐位相同 |
 | **M2** | 链表迭代器为什么要重载 `*` `->` `++`？迭代器失效的边界在哪？ | M0 | `list` 遍历/插入/删除 rc 与 clang 版一致 |
 | **M3** | `iterator_traits` 为什么必须**偏特化 `T*`**？算法怎么做到不关心容器？ | M1/M2 | 同一个 `distance()` 对裸指针与链表迭代器都正确 |

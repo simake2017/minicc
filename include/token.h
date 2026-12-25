@@ -73,6 +73,7 @@ enum class TokenType : uint8_t {
 
     // ── 运算符 ──
     Plus,             // +
+    PlusPlus,         // ++
     Minus,            // -
     Star,             // *
     Slash,            // /
