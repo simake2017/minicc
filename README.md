@@ -19,9 +19,9 @@
 | 指标 | 数值 |
 |---|---|
 | 核心代码（include + src） | 约 2.4 万行 C++20，全阶段中文日志 |
-| 单测 | **619** 例（googletest，断言不变量而非具体符号名） |
+| 单测 | **620** 例（googletest，断言不变量而非具体符号名） |
 | 集成测试 | **222** 份日志基线（编译日志 + 汇编全文 + 退出码 + 运行输出） |
-| 学习文档 | docs/learn/ 01..85（每篇点名标准章节 + clang 源码对照表） |
+| 学习文档 | docs/learn/ 01..86（每篇点名标准章节 + clang 源码对照表） |
 | 配套标准库 | ministl：vector / list / map / set（红黑树）/ 智能指针 / function / algorithm / ranges，与 std 随机对拍 |
 | 外部依赖 | 编译期零依赖；运行期借系统 `as` 产 .o，链接与运行时（_start + bump malloc）自研，**不依赖 libc/crt** |
 
@@ -109,6 +109,7 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 | NTTP（整型家族/字符/`auto`/值位参与偏特化） | [temp.arg.nontype] | tmpl 21..26、61..68 |
 | 模板实参的类型/表达式分界（`Box<a>` 纯值名短路、`Box<a+1>`、`Box<-a>`、`Box<a?b:a>`、比较表达式 `K<true < false>`，[learn/84](docs/learn/84-parser-template-arg-value-name-short-circuit.md)） | [temp.arg]/2 | tmpl 80、81、89 |
 | 模板默认实参（非类型表达式 / 依赖前序值形参 / `auto` 形态保持）与数组 type-id（using/typedef/形参/模板实参，[learn/85](docs/learn/85-parser-collaborators-default-args-array-typeid.md)） | [temp.param]/12 [dcl.array] | tmpl 89、90、91 |
+| 字面量形态判定收口到 `LiteralReader`（[learn/86](docs/learn/86-literal-reader-classification.md)） | [temp.arg.nontype]/1 [expr.const] | 单测 `LiteralClassificationKeepsWrittenForm` |
 | 字面量常量表达式作 NTTP 实参（`K<true+1>`、`K<'A'+1>`、`K<true?7:9>`） | [expr.const] [conv.prom] | tmpl 82 |
 | 类模板特化 / 偏特化 / 全特化 / 三路择优 | [temp.spec] | tmpl 27..32 |
 | decltype / SFINAE / void_t 探测 / 偏序裁决 | [dcl.type.decltype] CWG 1558 [temp.class.order] | tmpl 33..45 |
@@ -164,7 +165,7 @@ Sema 的符号表；Parser 只能通过窄的只读查询接口向 Sema 提问�
 
 ```bash
 ./build.sh                          # ① 0 警告
-ctest --test-dir build-linux -j6    # ② 619/619
+ctest --test-dir build-linux -j6    # ② 620/620
 ./logdiff.sh diff                   # ③ 222 份基线逐字节零漂移
 ```
 
@@ -195,7 +196,7 @@ tests/
 docs/
   00-项目章程.md      立项需求原文（项目定位与六大阶段要求的原话）
   business/00..08     ★ 业务流水线文档（每个业务一份：定位/判据/代码地图/测试/学习索引）
-  learn/01..85        学习文档（理论背景 + 设计决策 + clang 对照 + 可复现实验 + ASCII 图）
+  learn/01..86        学习文档（理论背景 + 设计决策 + clang 对照 + 可复现实验 + ASCII 图）
   specs/ designs/     业务流水线产物（spec 签字 → 设计 → 代码）
   specs/legacy/       早期 spec/design（保留作档案，不参与现行流程）
   constraints/        项目约束唯一权威（00..06，含文档标准与冲突裁决）

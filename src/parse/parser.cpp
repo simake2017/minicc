@@ -619,15 +619,24 @@ static std::string escapeCharText(const std::string& raw) {
     return out;
 }
 
-// 字面量解码：把一个字面量 Token 统一解成「值 + 类型形态 + 种类」。
+// 字面量解码：把一个字面量 Token 或裸字面量 AST 统一解成「值 + 类型形态 + 种类」。
 // 表达式节点与模板值实参共用这一份，避免 int/bool/char 的形态规则漂移。
+// 对照 clang：Parser::ParseTemplateArgument 只负责选类型/表达式分支，
+// 字面量本身的值与类型由 Sema 的 ExprConstant 统一处理；本仓把这份事实收在
+// LiteralReader，调用方只消费 Form，不再各自 static_cast AST 节点。
 class Parser::LiteralReader {
 public:
-    enum class Kind { Int, Bool, Char };
+    enum class Kind { Int, Bool, Char, NegInt };
     struct Value {
         Kind    kind;
         int64_t value;
         TypePtr type;
+    };
+    struct Form {
+        Kind        kind;
+        int64_t     value;
+        TypePtr     type;
+        std::string rawText;   // 字符字面量日志需要原 token 文本
     };
 
     static std::optional<Value> tryRead(const Token& tok) {
@@ -645,6 +654,73 @@ public:
             default:
                 return std::nullopt;
         }
+    }
+
+    // 只认 AST 顶层形态：字面量节点或一元负号包整数字面量。
+    // 不递归下钻子树——其他表达式统一记 valueExpr，交 Sema 常量折叠求值。
+    static std::optional<Form> classifyAst(const ExprPtr& expr) {
+        if (!expr) return std::nullopt;
+        switch (expr->kind) {
+            case NodeKind::IntLiteral: {
+                auto& lit = static_cast<IntLiteralExpr&>(*expr);
+                return Form{Kind::Int, lit.value,
+                            lit.literalType ? lit.literalType : Type::makeInt(), {}};
+            }
+            case NodeKind::BoolLiteral: {
+                auto& lit = static_cast<BoolLiteralExpr&>(*expr);
+                return Form{Kind::Bool, lit.value ? 1 : 0, Type::makeBool(), {}};
+            }
+            case NodeKind::CharLiteral: {
+                auto& lit = static_cast<CharLiteralExpr&>(*expr);
+                return Form{Kind::Char, lit.value, Type::makeChar(), {}};
+            }
+            case NodeKind::Unary: {
+                auto& u = static_cast<UnaryExpr&>(*expr);
+                if (u.op == UnaryOp::Neg && u.operand
+                    && u.operand->kind == NodeKind::IntLiteral) {
+                    auto& lit = static_cast<IntLiteralExpr&>(*u.operand);
+                    return Form{Kind::NegInt, -lit.value,
+                                lit.literalType ? lit.literalType : Type::makeInt(), {}};
+                }
+                return std::nullopt;
+            }
+            default:
+                return std::nullopt;
+        }
+    }
+
+    // 在 AST 形态之外再要求源码是裸写法：括号、一元加号等包装保持表达式路径，
+    // 与既有 [parse:targ] 日志和实例键形态兼容。
+    // demo：`4` / `4L` / `true` / `'a'`（1 token）⇒ Form；`-4`（2 token）⇒ NegInt；
+    //       `(1)`（3 token）、`+1`、`1 + 2` ⇒ nullopt（走 valueExpr）。
+    static std::optional<Form> classifyWritten(const ExprPtr& expr,
+                                               const Token* tokens,
+                                               size_t tokenCount) {
+        auto form = classifyAst(expr);
+        if (!form || !tokens) return std::nullopt;
+        switch (form->kind) {
+            case Kind::Int:
+                if (tokenCount != 1 || !tokens[0].is(TokenType::IntLiteral))
+                    return std::nullopt;
+                break;
+            case Kind::Bool:
+                if (tokenCount != 1
+                    || !(tokens[0].is(TokenType::KwTrue)
+                         || tokens[0].is(TokenType::KwFalse)))
+                    return std::nullopt;
+                break;
+            case Kind::Char:
+                if (tokenCount != 1 || !tokens[0].is(TokenType::CharLiteral))
+                    return std::nullopt;
+                form->rawText = tokens[0].text;
+                break;
+            case Kind::NegInt:
+                if (tokenCount != 2 || !tokens[0].is(TokenType::Minus)
+                    || !tokens[1].is(TokenType::IntLiteral))
+                    return std::nullopt;
+                break;
+        }
+        return form;
     }
 
     static int64_t decodeChar(const std::string& text) {
@@ -706,17 +782,18 @@ std::string Parser::TemplateArgumentParser::sourceText(size_t begin, size_t end)
     return text;
 }
 
-// 值实参统一出口：总是让 ExpressionParser 解析完整表达式，再按结果形态归档。
-// 单个字面量（或一元负号 + 整数字面量）保留 ofValue 与原有日志/形态；
-// 其余表达式记 valueExpr，求值留给 Sema。字面量判定看【消费后的 AST 与 token 跨度】，
-// 不再用首 Token 白名单或 isExprContinuation 前瞻。
+// 值实参统一出口：总是让 ExpressionParser 解析完整表达式，再按形态归档。
+// 裸字面量形态由 LiteralReader 判定，这里只负责日志策略与 ofValue/valueExpr 分流；
+// 判定看消费后的 AST 与 token 跨度，避免把括号、一元加号等误收进专用形态。
+// 对照 clang：Parser::ParseTemplateArgument 的 type-id/表达式分支选择与本函数同层，
+// 具体字面量值/类型规则不在 Parser 分叉，统一经 LiteralReader 后再交 Sema。
 TemplateArg Parser::TemplateArgumentParser::parseValueArgument(bool emitTargLog) {
     Parser& p = m_parser;
     const size_t start = p.m_pos;
     const bool savedStop = p.m_stopAtGreater;
     p.m_stopAtGreater = true;
 
-    // 表达式内的日志先暂存：裸字符字面量走旧专用分支时没有 [parse:literal] 行。
+    // 表达式内的日志先暂存：裸字符字面量走专用分支时没有 [parse:literal] 行。
     p.m_logBuffers.emplace_back();
     ExprPtr e;
     try {
@@ -736,54 +813,34 @@ TemplateArg Parser::TemplateArgumentParser::parseValueArgument(bool emitTargLog)
         else p.m_logBuffers.back() += exprLogs;
     };
 
-    if (end == start + 1) {
-        const Token& tok = p.m_tokens[start];
-        if (tok.is(TokenType::IntLiteral) && e->kind == NodeKind::IntLiteral) {
-            auto& lit = static_cast<IntLiteralExpr&>(*e);
-            TypePtr ty = lit.literalType ? lit.literalType : Type::makeInt();
-            if (emitTargLog) {
-                p.logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
-                    lit.value, ty->toString());
+    auto literal = LiteralReader::classifyWritten(
+        e, end > start ? &p.m_tokens[start] : nullptr, end - start);
+    if (literal) {
+        if (emitTargLog) {
+            switch (literal->kind) {
+                case LiteralReader::Kind::Int:
+                    p.logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): integer literal {} (形态 {})\n",
+                        literal->value, literal->type->toString());
+                    break;
+                case LiteralReader::Kind::Bool:
+                    p.logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
+                        literal->value ? "true" : "false", literal->value);
+                    break;
+                case LiteralReader::Kind::Char:
+                    p.logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
+                        escapeCharText(literal->rawText), literal->value);
+                    break;
+                case LiteralReader::Kind::NegInt:
+                    p.logParse(
+                        "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
+                        literal->value, literal->type->toString());
+                    break;
             }
-            return TemplateArg::ofValue(lit.value, ty);
         }
-        if ((tok.is(TokenType::KwTrue) || tok.is(TokenType::KwFalse))
-            && e->kind == NodeKind::BoolLiteral) {
-            auto& lit = static_cast<BoolLiteralExpr&>(*e);
-            if (emitTargLog) {
-                p.logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): bool literal {} ({})\n",
-                    lit.value ? "true" : "false", lit.value ? 1 : 0);
-            }
-            return TemplateArg::ofValue(lit.value ? 1 : 0, Type::makeBool());
-        }
-        if (tok.is(TokenType::CharLiteral) && e->kind == NodeKind::CharLiteral) {
-            auto& lit = static_cast<CharLiteralExpr&>(*e);
-            if (emitTargLog) {
-                p.logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): char literal '{}' ({})\n",
-                    escapeCharText(tok.text), lit.value);
-            }
-            return TemplateArg::ofValue(lit.value, Type::makeChar());
-        }
-    }
-    else if (end == start + 2 && p.m_tokens[start].is(TokenType::Minus)
-             && p.m_tokens[start + 1].is(TokenType::IntLiteral)
-             && e->kind == NodeKind::Unary) {
-        auto& u = static_cast<UnaryExpr&>(*e);
-        if (u.op == UnaryOp::Neg && u.operand
-            && u.operand->kind == NodeKind::IntLiteral) {
-            auto& lit = static_cast<IntLiteralExpr&>(*u.operand);
-            TypePtr ty = lit.literalType ? lit.literalType : Type::makeInt();
-            int64_t value = -lit.value;
-            if (emitTargLog) {
-                p.logParse(
-                    "  [parse:targ] ★ non-type argument (NTTP): negative integer {} (形态 {})\n",
-                    value, ty->toString());
-            }
-            return TemplateArg::ofValue(value, ty);
-        }
+        return TemplateArg::ofValue(literal->value, literal->type);
     }
 
     flushExprLogs();

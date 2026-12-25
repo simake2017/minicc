@@ -210,6 +210,16 @@ TEST(TemplateArgumentExpression, BareLiteralStillUsesSpecializedValuePath) {
     EXPECT_TRUE(has(r.log, "constant expression 'true ? 1 : 2'")) << r.log;
 }
 
+// ── 字面量形态识别：裸写走 ofValue，带括号退回普通表达式 ────────────────────
+TEST(TemplateArgumentExpression, LiteralClassificationKeepsWrittenForm) {
+    auto r = analyze(
+        "template<long N> struct Buf { int v; };\n"
+        "void f() { Buf<-4L> a; Buf<(4)> b; }\n");
+    EXPECT_FALSE(r.failed) << r.message;
+    EXPECT_TRUE(has(r.log, "negative integer -4 (形态 long)")) << r.log;
+    EXPECT_TRUE(has(r.log, "constant expression '( 4 )'")) << r.log;
+}
+
 // ── 数组类型进纯类型位置：模板实参、using、typedef、形参声明 ────────────────
 TEST(ArrayTypeId, ArraySuffixInTypeIdPositions) {
     auto r = analyze(
