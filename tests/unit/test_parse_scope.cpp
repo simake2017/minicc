@@ -17,6 +17,8 @@
 
 #include "parse_scope.h"
 
+#include "ast.h"
+
 #include <gtest/gtest.h>
 
 using namespace minicc;
@@ -347,6 +349,78 @@ TEST(ParseScopeCanonical, MissingNameYieldsEmptyNotFabricatedName) {
     EXPECT_EQ(t.canonical("ns::NoSuch", ""), "");
     EXPECT_EQ(t.canonical("NoSuch::X", ""), "");
     EXPECT_EQ(t.canonical("NoSuch", ""), "");
+}
+
+// ── 模板形参负载：形参名与形参节点登记在同一层作用域（学习文档：模板形参可见性）────────
+
+TEST(ParseScopeTemplateParam, DeclaredParamIsFoundInItsScopeLayer) {
+    ParseScopeTable t;
+    TemplateParam tp;
+    tp.name = "T";
+    t.openScope(ScopeKind::TemplateParam, "", 0u);
+    t.declare("T", ScopeBit::Type, &tp);
+    EXPECT_EQ(t.lookupTemplateParam("T"), &tp);
+    EXPECT_EQ(t.classify("T"), ScopeBit::Type);
+    t.leave();
+    // 形参层不持久化：离开模板声明后既不可见也查不到形参节点。
+    EXPECT_EQ(t.lookupTemplateParam("T"), nullptr);
+    EXPECT_EQ(t.classify("T"), 0u);
+}
+
+TEST(ParseScopeTemplateParam, InnerParamShadowsOuterAndReturns) {
+    ParseScopeTable t;
+    TemplateParam outer;
+    outer.name = "T";
+    TemplateParam inner;
+    inner.name = "T";
+    t.openScope(ScopeKind::TemplateParam, "", 0u);
+    t.declare("T", ScopeBit::Type, &outer);
+    t.openScope(ScopeKind::TemplateParam, "", 0u);
+    t.declare("T", ScopeBit::Type, &inner);
+    EXPECT_EQ(t.lookupTemplateParam("T"), &inner);   // 内层遮蔽外层
+    t.leave();
+    EXPECT_EQ(t.lookupTemplateParam("T"), &outer);   // 出内层，外层回来
+    t.leave();
+    EXPECT_EQ(t.lookupTemplateParam("T"), nullptr);
+}
+
+TEST(ParseScopeTemplateParam, ParamKindsShareOneChain) {
+    // 类型形参、NTTP、模板模板形参都在同一条作用域链上，种类位不同、节点各是各的。
+    ParseScopeTable t;
+    TemplateParam ty;
+    ty.name = "T";
+    ty.kind = TemplateParamKind::Type;
+    TemplateParam nt;
+    nt.name = "N";
+    nt.kind = TemplateParamKind::NonType;
+    TemplateParam tt;
+    tt.name = "C";
+    tt.kind = TemplateParamKind::Template;
+    t.openScope(ScopeKind::TemplateParam, "", 0u);
+    t.declare("T", ScopeBit::Type, &ty);
+    t.declare("N", ScopeBit::Value, &nt);
+    t.declare("C", ScopeBit::Template, &tt);
+    EXPECT_EQ(t.lookupTemplateParam("T"), &ty);
+    EXPECT_EQ(t.lookupTemplateParam("N"), &nt);
+    EXPECT_EQ(t.lookupTemplateParam("C"), &tt);
+    EXPECT_EQ(t.lookupTemplateParam("NoSuch"), nullptr);
+    t.leave();
+}
+
+TEST(ParseScopeTemplateParam, OrdinaryDeclarationShadowsOuterParam) {
+    // 内层普通声明同名 ⇒ 遮蔽外层模板形参（[basic.scope.scope]）。
+    ParseScopeTable t;
+    TemplateParam tp;
+    tp.name = "T";
+    t.openScope(ScopeKind::TemplateParam, "", 0u);
+    t.declare("T", ScopeBit::Type, &tp);
+    t.openScope(ScopeKind::Class, "Box", ScopeBit::Type);
+    t.declare("T", ScopeBit::Value);                 // 类里有个成员叫 T
+    EXPECT_EQ(t.classify("T"), ScopeBit::Value);
+    EXPECT_EQ(t.lookupTemplateParam("T"), nullptr);  // 被内层普通声明挡住
+    t.leave();
+    EXPECT_EQ(t.lookupTemplateParam("T"), &tp);      // 出了类作用域，形参回来
+    t.leave();
 }
 
 }  // namespace

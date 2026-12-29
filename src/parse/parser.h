@@ -47,30 +47,9 @@ private:
     std::vector<Token> m_tokens;   // 完整 Token 序列（含末尾哨兵 Eof）
     size_t             m_pos = 0;  // 游标：下一个待消费的 Token 下标
 
-    // 模板形参帧随模板体保持有效，内层同名形参遮蔽外层。
-    // 例：Box<T> 的成员模板 get<U> 可同时查询 T 与 U。
-    struct TemplateParamFrame {
-        const TemplateDecl* owner  = nullptr;  // 归属：这是哪个 template<>
-        size_t              count  = 0;        // 已注册形参个数（随解析推进增长）
-        TemplateParamFrame* parent = nullptr;  // 外层帧（clang: Scope::getParent()）
-        Parser*             parser = nullptr;  // 出栈时回写 m_currentFrame
-
-        TemplateParamFrame(Parser* p, const TemplateDecl* d)
-            : owner(d), parent(p->m_currentFrame), parser(p) {
-            p->m_currentFrame = this;                        // ← 入栈
-        }
-        ~TemplateParamFrame() {
-            if (parser) parser->m_currentFrame = parent;     // ← 出栈
-        }
-        TemplateParamFrame(const TemplateParamFrame&) = delete;
-        TemplateParamFrame& operator=(const TemplateParamFrame&) = delete;
-    };
-
-    // 当前帧（无模板上下文时为 nullptr）—— 对应 clang 的"当前 Scope"
-    TemplateParamFrame* m_currentFrame = nullptr;
-
     // 从内向外查询形参，返回种类信息而非仅判断存在。
     // 例：template<class T,int N> 中 T 是类型形参，N 是值形参。
+    // 形参身份存在 Sema 活作用域表的 TemplateParam 层，Parser 不另持一份。
     const TemplateParam* lookupTemplateParam(const std::string& name) const;
 
     // ── Token 流操作（LL(1) 前瞻的底层设施）──
@@ -159,7 +138,8 @@ private:
     std::unique_ptr<SemanticAnalyzer> m_ownedSema;
 
     // 名字登记助手统一类、模板与值的分类规则。
-    void declareName(const std::string& name, unsigned bits);
+    void declareName(const std::string& name, unsigned bits,
+                     const TemplateParam* param = nullptr);
     void openScope(ScopeKind kind, const std::string& name, unsigned bits);
     void closeScope();
 
@@ -209,10 +189,9 @@ private:
     TemplateDeclPtr    parseTemplateDecl();
     // 模板形参表解析（[temp.param]）—— 自由模板与成员模板【共用同一份】。
     // 形参表是同一个文法、同一条语义规则 ⇒ 只有一处实现（两处各写一遍必然漂移）。
-    // 调用方负责"建帧 + 开模板形参作用域"（模板体解析期间形参要在作用域内），
+    // 调用方负责"开模板形参作用域"（模板体解析期间形参要在作用域内），
     // 本函数只管形参表本体 + expect('>') + 默认实参约束检查。
-    void               parseTemplateParameterList(TemplateDecl& decl,
-                                                   TemplateParamFrame& frame);
+    void               parseTemplateParameterList(TemplateDecl& decl);
     // outSpecPattern 非空时，若类名后紧跟模板 id（Box<T*, T>），
     // 把尖括号里的模式写回该向量 —— 供 parseTemplateDecl 判定偏特化/全特化。
     ClassDeclPtr       parseClassDecl(std::vector<TemplateArg>* outSpecPattern = nullptr);

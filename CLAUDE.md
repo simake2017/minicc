@@ -41,6 +41,25 @@
 
 ### 最近批次（完整记录）
 
+✅ **模板形参可见性收进解析期作用域表已完成（BUGS.md B98，docs/learn/88）** ——
+★ 起点是用户指着 `parser.cpp:174` 问「**这里还要专门形成一个 templateParam 的链吗，
+如果使用之前的作用域链不行么？**」——核实：`TemplateParamFrame` 与
+`ParseScopeTable` 的 `TemplateParam` 层在同一处进出（`:1492` / `:1862`），
+形参名早已登记进作用域表（`:1440`），只有"是哪一位形参"仍靠第二套栈。
+① **表补负载**：`NameInfo` 加 `const TemplateParam* param`；`declare(name,bits,param)`
+同条写入；新增 `ParseScopeTable::lookupTemplateParam` 沿同一作用域链内→外首命中，
+命中普通声明即返回空（遮蔽规则与 `classify` 一致）；
+② **Parser 收口**：`TemplateParamFrame`/`m_currentFrame` 整块删除，
+`parseTemplateParameterList` 不再收 frame，`lookupTemplateParam` 转调
+`Sema::lookupParseTemplateParam`；登记处传 `&tp`（形参由 shared_ptr 拥有、指针稳定）；
+③ **两阶段**：先等价迁移（跳过无负载条目）确认 ctest 637/637 + 集成 226 份零漂移，
+再收紧首命中遮蔽并加单测。
+测试 `ParseScopeTemplateParam.*` **4 例** + 突变
+`tools/verify-template-param-scope-mutations.py` **3/3 单测侧全红**；
+全量 ctest 631 → **638/638**；集成 226 份逐字节零漂移（阶段二收紧形态此前无集成覆盖）。
+★ **边界**：`shadowing template parameter` 诊断未做／形参层深与位置身份未建／
+`Box<T>::Inner<U>` 嵌套模板成员实参替换缺口不在本条。
+
 ✅ **字面量形态判定收口到 `LiteralReader` 已完成（commit 7556938，docs/learn/86）** ——
 `parseValueArgument()` 原先按 token 跨度逐 token `static_cast` 判裸字面量；新增
 `LiteralReader`（`tryRead` / `classifyAst` / `classifyWritten` / `decodeChar`）
@@ -643,6 +662,7 @@ build 0 警告。文档 docs/learn/71 + BUGS.md B79 + ROADMAP §0.1 批 0-21 ✅
 | 77 | Parser 协作者收口 + 模板默认实参表达式 + 数组 type-id（BUGS.md B96） | learn/85 ｜ B96 ｜ tests×4 |
 | 78 | 字面量形态判定收口到 LiteralReader（commit 7556938） | learn/86 ｜ tests×1 改契约 |
 | 79 | M0 运算符重载（BUGS.md B97） | learn/87 ｜ B97 ｜ tests×5 |
+| 80 | 模板形参可见性收进解析期作用域表（BUGS.md B98） | learn/88 ｜ B98 ｜ tests×4 |
 
 ### 交接状态
 

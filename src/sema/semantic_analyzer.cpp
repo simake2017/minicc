@@ -1808,8 +1808,14 @@ void SemanticAnalyzer::leaveParseScope() {
     m_parseScopes.leave();
 }
 
-void SemanticAnalyzer::declareParseName(const std::string& name, unsigned bits) {
-    m_parseScopes.declare(name, bits);
+void SemanticAnalyzer::declareParseName(const std::string& name, unsigned bits,
+                                        const TemplateParam* param) {
+    m_parseScopes.declare(name, bits, param);
+}
+
+const TemplateParam* SemanticAnalyzer::lookupParseTemplateParam(
+    const std::string& name) const {
+    return m_parseScopes.lookupTemplateParam(name);
 }
 
 std::string SemanticAnalyzer::openParseScope(ScopeKind kind,

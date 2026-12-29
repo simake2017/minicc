@@ -89,17 +89,33 @@ std::size_t ParseScopeTable::nameScopeIndex() const {
     return 0;
 }
 
-// 登记名字到当前（最内层）作用域。同名再登记 ⇒ 位并集。
-void ParseScopeTable::declare(const std::string& name, unsigned bits) {
+// 登记名字到当前（最内层）作用域。同名再登记 ⇒ 位并集；形参负载随非空指针写入。
+void ParseScopeTable::declare(const std::string& name, unsigned bits,
+                              const TemplateParam* param) {
     Scope& cur = m_stack.back();
     auto it = cur.names.find(name);
     if (it == cur.names.end()) {
         NameInfo info;
         info.bits = bits;
+        info.param = param;
         cur.names.emplace(name, std::move(info));
     } else {
         it->second.bits |= bits;
+        if (param) it->second.param = param;
     }
+}
+
+// 模板形参查询：与 classify 同一条作用域链，同一套遮蔽规则。
+// 首命中即停（[basic.scope.scope]）：命中带形参负载的条目 ⇒ 返回该形参；
+// 命中普通声明（无负载）⇒ 它遮蔽了外层同名模板形参，返回空、不再外溯。
+const TemplateParam* ParseScopeTable::lookupTemplateParam(
+    const std::string& name) const {
+    for (auto it = m_stack.rbegin(); it != m_stack.rend(); ++it) {
+        auto n = it->names.find(name);
+        if (n == it->names.end()) continue;
+        return n->second.param;
+    }
+    return nullptr;
 }
 
 // 声明"引入作用域的名字"并进入该作用域（clang 的 PushOnScopeChains + EnterScope）。

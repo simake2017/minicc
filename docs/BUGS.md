@@ -5792,3 +5792,43 @@ CodeGen 消费 `operatorCall`，引用返回交地址、值语境 `emitValueExpr
 
 ★ **边界**：仅六类 M0 运算符；`operator->`/new/delete/转换运算符/后缀 `++`/复合赋值未做；
 不做重写候选；模板运算符函数、默认实参、ref-qualifier、返回局部引用诊断未覆盖。
+
+## B98. 模板形参两份链并存：种类位在作用域表、形参身份只在 Parser 帧链（✅ 已收口）
+
+- severity: low（重构收口 + 遮蔽语义补齐；集成 226 份零漂移）
+  ｜ status: **fixed** ｜ related: `src/sema/parse_scope.h/.cpp` 的
+  `NameInfo::param` / `lookupTemplateParam`，`src/sema/semantic_analyzer.*` 的
+  `declareParseName` / `lookupParseTemplateParam`，`src/parse/parser.h/.cpp` 的
+  `lookupTemplateParam` / `parseTemplateParameterList`；docs/learn/88
+
+**现象**：`template<class T> struct Box { T v; };` 里 `T` 的"存在"登记在
+`ParseScopeTable` 的 `TemplateParam` 层（`classify("T") == Type`），但"是哪一位
+形参"（kind / nonType / defaultArg）只能从 Parser 自己的 `TemplateParamFrame`
+链回答。两条栈在同一个位置进出、生命周期完全同步，却是两份独立状态；
+`lookupTemplateParam` 也看不见内层普通声明 ⇒ `template<class T> struct Box { int T; T x; };`
+里同名成员无法按 `[basic.scope.scope]` 遮蔽外层模板形参。
+
+**病灶**：
+① `NameInfo` 只有 `bits` / `scopePath`，没有形参负载 ⇒ 作用域链答不出形参身份；
+② Parser 维护 `TemplateParamFrame` + `m_currentFrame` 第二套栈，与
+   `openScope(ScopeKind::TemplateParam)` 重复；
+③ 查找只看形参帧、普通声明同名条目不参与首命中 ⇒ 遮蔽语义缺一环。
+
+**修法**：
+① `ParseScopeTable::NameInfo` 增加 `const TemplateParam* param`；
+   `declare(name, bits, param = nullptr)` 与种类位同条写入；新增
+   `ParseScopeTable::lookupTemplateParam` 沿同一作用域链内→外首命中，
+   命中普通声明即返回空（遮蔽），与 `classify` 顺序一致；
+② `SemanticAnalyzer::declareParseName` 带形参指针、新增 `lookupParseTemplateParam`
+   转发；`Parser::lookupTemplateParam` 改一行转调，删 `TemplateParamFrame` 与
+   `m_currentFrame`，`parseTemplateParameterList` 不再收 frame；
+③ 两阶段落地：先等价迁移（跳过无负载条目）确认零漂移，再收紧首命中遮蔽并补单测。
+
+**验证**：单测 `ParseScopeTemplateParam.*` 4 例（登记 / 内外层遮蔽 / 三种形参同链 /
+普通声明遮蔽）；突变 `tools/verify-template-param-scope-mutations.py` 3/3 单测侧全红
+（登记丢指针 / 链方向反 / 遮蔽判据退场）；全量 ctest 631 → **638/638**；
+集成 226 份逐字节零漂移（阶段二收紧形态此前无集成用例覆盖，观测点在表单测层）。
+文档 docs/learn/88。
+
+★ **边界**：`shadowing template parameter` 诊断未做；形参层深/位置身份未建；
+`Box<T>::Inner<U>` 嵌套模板成员实参替换缺口不在本条。

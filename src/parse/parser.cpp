@@ -88,9 +88,10 @@ Parser::~Parser() = default;
 
 // 声明点将名字登记到 Sema 的活作用域表，避免 Parser 维护另一份名字事实。
 // 参考：clang/lib/Parse/ParseDecl.cpp 的 Actions 声明回调。
-void Parser::declareName(const std::string& name, unsigned bits) {
+void Parser::declareName(const std::string& name, unsigned bits,
+                         const TemplateParam* param) {
     if (!m_sema) return;
-    m_sema->declareParseName(name, bits);
+    m_sema->declareParseName(name, bits, param);
 }
 
 void Parser::openScope(ScopeKind kind, const std::string& name, unsigned bits) {
@@ -170,15 +171,12 @@ const Token& Parser::advance() {
 }
 
 // 模板形参按作用域由内向外查找，支持同名遮蔽。
+// 形参身份存在 Sema 活作用域表的 TemplateParam 层（登记时带形参节点），
+// 本函数只做转发；Parser 不再另持形参帧链。
 // `T` 命中类型形参时建 TemplateParam；NTTP 名仍交实参分流或 Sema 判断。
 const TemplateParam* Parser::lookupTemplateParam(const std::string& name) const {
-    for (const TemplateParamFrame* f = m_currentFrame; f; f = f->parent) {
-        for (size_t i = 0; i < f->count; i++) {
-            const TemplateParam& p = *f->owner->templateParams[i];
-            if (p.name == name) return &p;   //  现取，扩容后依然有效
-        }
-    }
-    return nullptr;
+    if (!m_sema) return nullptr;
+    return m_sema->lookupParseTemplateParam(name);
 }
 
 // ── 前瞻判断（LL(1) 的核心动作）：只比较类型，不消费。──
@@ -1296,7 +1294,7 @@ TypeAliasDeclPtr Parser::parseTypeAliasDecl() {
 // [temp.param]：自由模板与成员模板共用形参表解析，支持类型、值及模板模板形参。
 // 调用方管理形参作用域，使其覆盖整个模板体；本函数同步形参表与可见计数。
 // 参考：clang/lib/Parse/ParseTemplate.cpp:Parser::ParseTemplateParameters。
-void Parser::parseTemplateParameterList(TemplateDecl& decl, TemplateParamFrame& frame) {
+void Parser::parseTemplateParameterList(TemplateDecl& decl) {
     logParse("  [parse:template]   parsing parameter list <");
 
     // 解析形参表 —— 形参位扫到哪种写法 ⇒ 建出哪种 TemplateParam：
@@ -1421,16 +1419,16 @@ void Parser::parseTemplateParameterList(TemplateDecl& decl, TemplateParamFrame& 
                     param.name, param.defaultArg.toString());
             }
 
-            // 形参入表与 frame.count 必须同步，否则模板体查询不到刚声明的类型或值形参。
+            // 形参入表与作用域登记必须同步，否则模板体查询不到刚声明的类型或值形参。
             // 参考：clang/lib/Sema/SemaTemplate.cpp:Sema::ActOnTypeParameter。
             decl.typeParams.push_back(param.name);
             decl.templateParams.push_back(
                 std::make_shared<TemplateParam>(std::move(param)));
-            frame.count = decl.templateParams.size();   // ← 可见范围同步扩张
 //  形参名登记进【模板形参作用域】—— 种类位按形参形态分：
 // 类型形参 ⇒ 类型位 / NTTP ⇒ 值位 / 模板模板形参 ⇒ 模板位。
 //  位置与上面那两行同步（都在默认实参解析之后）—— [basic.scope.pdecl]/9：
 // 形参名的作用域从其声明符之后才开始。
+// ★ 形参节点指针随登记一起进表：作用域链同时回答"它是什么"与"是哪一位形参"。
             {
                 const TemplateParam& tp = *decl.templateParams.back();
                 unsigned paramBits = ScopeBit::Type;
@@ -1439,7 +1437,7 @@ void Parser::parseTemplateParameterList(TemplateDecl& decl, TemplateParamFrame& 
                 } else if (tp.kind == TemplateParamKind::Template) {
                     paramBits = ScopeBit::Template;
                 }
-                declareName(tp.name, paramBits);
+                declareName(tp.name, paramBits, &tp);
             }
             logParse(
                 "  [parse:template]   ↗ register tparam '{}' into scope\n",
@@ -1485,23 +1483,18 @@ TemplateDeclPtr Parser::parseTemplateDecl() {
     expect(TokenType::KwTemplate, "Expected 'template'");
     expect(TokenType::Less, "Expected '<' after 'template'");
 
-    // ── 形参作用域建帧：构造即入栈、析构即出栈，使形参表与模板体解析期间
-    //    parseType 能把裸 T 识别为 TemplateParam 节点。对照 clang：
-    //    ParseTemplateParameters 的 TemplateScopes.Enter(TemplateParamScope)
+    // ── 进模板形参作用域：形参名（连同形参节点）登记进这一层，模板体
+    //    （类体/函数体）解析期间可见 —— `template<class T> struct Box { T v; };` 里的 T。
+    //    该作用域对【名字登记】是透明的：模板自己的名字（Box）属于外层作用域。
+    //    对照 clang：ParseTemplateParameters 的 TemplateScopes.Enter(TemplateParamScope)
     //    （ParseTemplate.cpp:332），同样开在解析形参表之前、MultiParseScope 析构时 Exit。
     //    （理论见 docs/learn/30）
-    TemplateParamFrame frame(this, decl.get());
-    //  进模板形参作用域：形参名登记进这一层，模板体（类体/函数体）
-    // 解析期间可见 —— `template<class T> struct Box { T v; };` 里的 T。
-    //  该作用域对【名字登记】是透明的：模板自己的名字（Box）属于外层作用域。
-    // 对照 clang：ParseTemplateParameters 的 TemplateScopes.Enter(TemplateParamScope)
-    // （clang/lib/Parse/ParseTemplate.cpp:332）。
     openScope(ScopeKind::TemplateParam, "", 0u);
 
     //  形参表解析【复用共享实现】—— 自由模板与成员模板共用同一份文法与语义规则。
-    parseTemplateParameterList(*decl, frame);
+    parseTemplateParameterList(*decl);
 
-    // （形参已在上面循环里逐个注册进 frame；frame 是栈上局部对象，返回时析构自动出栈。）
+    // （形参已在上面循环里逐个登记进当前作用域层；离开本作用域时随之不可见。）
 
     // 解析模板体：类模板 或 函数模板（S1+）
     // 分派依据：template<...> 之后的第一个 Token
@@ -1624,10 +1617,9 @@ TemplateDeclPtr Parser::parseTemplateDecl() {
     }
     logParse("{}", summary);
 
-    // ── 帧出栈 ──
-    //  这里【什么都不用写】：frame 是栈上局部对象，函数返回时析构，析构里回写
-    // m_currentFrame = parent 完成出栈；异常路径由栈展开同样保证
-    // （对照 clang 的 MultiParseScope）。
+    // ── 形参作用域已在上面的 closeScope() 出栈 ──
+    //  形参节点仍由 TemplateDecl 的 shared_ptr 持有，指针在表外继续有效；
+    //  作用域层弹出后形参名立即不可见（与 clang 的 MultiParseScope 同理）。
     logParse("  [parse:template]   ↘ tparam scope popped\n");
 
     return decl;
@@ -1867,9 +1859,8 @@ ClassDeclPtr Parser::parseClassDecl(std::vector<TemplateArg>* outSpecPattern) {
             advance();
             expect(TokenType::Less, "Expected '<' after 'template'");
             auto memTmpl = std::make_shared<TemplateDecl>();
-            TemplateParamFrame memFrame(this, memTmpl.get());
             openScope(ScopeKind::TemplateParam, "", 0u);
-            parseTemplateParameterList(*memTmpl, memFrame);
+            parseTemplateParameterList(*memTmpl);
 
             if (check(TokenType::KwClass) || check(TokenType::KwStruct)) {
                 memTmpl->classTemplate = parseClassDecl();

@@ -15,15 +15,19 @@
 
 namespace minicc {
 
+struct TemplateParam;   // 形参节点由 TemplateDecl 持有，表里只存稳定指针
+
 // ═══ 解析期活作用域表 ═══════════════════════════════════════════════════════
 class ParseScopeTable {
 public:
-    // 名字条目：种类位 + （非空时）它引入的作用域路径。
+    // 名字条目：种类位 + （非空时）它引入的作用域路径 + 模板形参负载。
     // scopePath 非空 ⇔ 该名字是一个【作用域名字】（namespace / 类）——
     // 限定名查找靠它把 "N::B" 的限定者 N 落到对应那层作用域。
+    // param 非空 ⇔ 该名字是模板形参名；指向的节点同时回答"是哪一位形参"。
     struct NameInfo {
-        unsigned    bits = 0;
-        std::string scopePath;
+        unsigned             bits = 0;
+        std::string          scopePath;
+        const TemplateParam* param = nullptr;
     };
 
     struct Scope {
@@ -45,8 +49,13 @@ public:
 
     // ── 登记名字（对照 clang Sema::PushOnScopeChains）──
     // 登记进**当前**（最内层）作用域。同名再登记 ⇒ 位并集（一个名字可以同时
-    // 是类型与模板）。
-    void declare(const std::string& name, unsigned bits);
+    // 是类型与模板）。param 非空 ⇒ 该名字是模板形参名，一并记下是哪一位形参。
+    void declare(const std::string& name, unsigned bits,
+                 const TemplateParam* param = nullptr);
+
+    // 沿作用域链内→外查找模板形参名，返回对应形参节点；不是形参/查不到返回空。
+    // 与 classify 共用同一条链与遮蔽顺序：模板形参没有第二条查找路径。
+    const TemplateParam* lookupTemplateParam(const std::string& name) const;
 
     // 登记引入作用域的名字并进入该作用域；模板形参层对登记位置透明。
     // 例：template<class T> struct Box 的 Box 登记到外层，而 T 留在形参层。

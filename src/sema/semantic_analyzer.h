@@ -192,8 +192,11 @@ public:
     // 离开当前作用域。
     void leaveParseScope();
     // 声明一个名字到当前作用域（位并集；ScopeBit::Type / Namespace /
-    // Template / Value）。
-    void declareParseName(const std::string& name, unsigned bits);
+    // Template / Value）。param 非空 ⇒ 该名字是模板形参名，表里一并记下形参节点。
+    void declareParseName(const std::string& name, unsigned bits,
+                          const TemplateParam* param = nullptr);
+    // 沿解析期作用域链查模板形参名，返回形参节点；不是形参/查不到返回空。
+    const TemplateParam* lookupParseTemplateParam(const std::string& name) const;
     // 声明一个"引入作用域的名字"并进入该作用域（clang 的
     // PushOnScopeChains + EnterScope 两步合一）；返回新作用域的路径。
     std::string openParseScope(ScopeKind kind, const std::string& name,
